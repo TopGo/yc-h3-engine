@@ -1,0 +1,459 @@
+"""All external requests are intercepted, including accidental calls from the CLI."""
+import argparse
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "tools"))
+import h3
+import pack_skillhub
+from lib import batch, config, fsutil, http_util as http, ledger, tasks, video_common as video
+from lib import runninghub, chenyu
+
+TEXT = "integrated_multimodal_description: [Shot 1] Wind\noverall_soundscape: wind\nnon_diegetic_music: N/A"
+REF = ("subject_definitions: A\nsummary: A\nretention_analysis: A\ndetailed_description: [Shot 1] A"
+       "\noverall_soundscape: rain\nnon_diegetic_music: N/A")
+ENV = {"CHENYU_API_KEY": "mock-chenyu-only", "RUNNINGHUB_API_KEY": "mock-running-only",
+       "RUNNINGHUB_WORKFLOW_ID": "12345"}
+
+
+class Offline(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.data = self.root / "state"
+        self.out = self.root / "clip.mp4"
+        self.file = self.root / "batch.json"
+        for mock in (patch.dict(os.environ, ENV, clear=False),
+                     patch.object(config, "global_env_path", return_value=self.root / "global.env"),
+                     patch.object(urllib.request.OpenerDirector, "open", side_effect=AssertionError("offline"))):
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.cfg = config.load_config(data_dir=self.data, cwd=self.root, environ=ENV)
+
+    def cli(self, *argv, code=0):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), patch.object(config, "load_config", return_value=self.cfg):
+            actual = h3.main([*map(str, argv), "--json"])
+        self.assertEqual(actual, code, stdout.getvalue())
+        for key in ("RUNNINGHUB_API_KEY", "CHENYU_API_KEY"):
+            self.assertNotIn(ENV[key], stdout.getvalue())
+        return json.loads(stdout.getvalue())
+
+    def plan(self, **changes):
+        return batch.prepare(self.cfg, dict({"out": str(self.out), "prompt": TEXT}, **changes), "chenyu")
+
+    def write_batch(self, *items):
+        self.file.write_text(json.dumps(dict(provider="chenyu", defaults={"prompt": TEXT}, items=list(items))),
+                             encoding="utf-8")
+
+    def test_cli_quotes_and_routing(self):
+        q = self.cli("preflight", "--prompt", TEXT)
+        self.assertEqual((q["estimated_cny"], q["frames"], q["resolution"]), (0.298667, 124, [1664, 928]))
+        for seconds, frames, cost in [(1, 39, .1145), (2, 56, .151333)]:
+            q = self.cli("preflight", "--prompt", TEXT, "--seconds", seconds)
+            self.assertEqual((q["frames"], q["estimated_cny"]), (frames, cost))
+        q = self.cli("preflight", "--prompt", TEXT, "--seconds", 2.5, "--aspect", "9:16")
+        self.assertEqual(q["selected_provider"], "runninghub")
+        self.assertEqual(q["routing_skipped"][0]["provider"], "chenyu")
+        self.assertEqual(q["estimated_points"], round(round(2.5 * 37) * .23, 1))
+        self.assertEqual(q["resolution"], [928, 1664])
+        self.assertFalse(self.data.exists())
+
+    def test_unpriced_and_limits(self):
+        for flags in [("--workflow", "jinyu-combat"), ("--upscale-2x",), ("--megapixels", 0.9),
+                      ("--steps", 7), ("--width", 64, "--height", 96)]:
+            q = self.cli("preflight", "--prompt", TEXT, *flags, code=2)
+            self.assertEqual(q["pricing_status"], "unpriced")
+        for flags in [("--task", "i2v"), ("--steps", 6), ("--width", 33), ("--steps", 101),
+                      ("--width", 1664, "--height", 1664), ("--mystic-strength", "nan"),
+                      ("--seconds", 0.1), ("--provider", "chenyu", "--steps", 12)]:
+            self.cli("preflight", "--prompt", TEXT, *flags, code=3)
+
+    def test_prompt_failures_and_warnings(self):
+        for body in ["[Shot 2]", "[Shot 1] At 00:01.000,", "[Shot 1] A [Shot 2] B",
+                     "[Shot 1] A [Shot 2] At 00:05.000,", "[Shot 1] <Audio 1>"]:
+            self.cli("preflight", "--prompt", TEXT.replace("[Shot 1]", body), code=3)
+        self.cli("preflight", "--prompt", TEXT.replace("N/A", "song"), "--no-music", code=3)
+        q = self.cli("preflight", "--prompt", TEXT.replace("Wind", "风 without subtitles"), code=2)
+        self.assertGreaterEqual(len(q["warnings"]), 2)
+
+    def test_config_layers_and_init(self):
+        local, custom = self.root / ".env", self.root / "custom"
+        for path, value in [(config.global_env_path(), "global"), (local, "local"), (custom, "custom")]:
+            config.update_env_file(path, {"CHENYU_API_KEY": value})
+        cfg = config.load_config(cwd=self.root, env_file=custom, environ=ENV)
+        self.assertEqual(cfg.get("CHENYU_API_KEY"), "custom")
+        self.assertEqual(config.load_config(cwd=self.root).get("CHENYU_API_KEY"), "local")
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(ENV))):
+            self.cli("init", "--from-stdin-json", "--update")
+        self.assertEqual(config.read_env_file(config.global_env_path()), ENV)
+        self.assertNotIn("hidden", str(fsutil.redact_data({"Authorization": "Bearer hidden"})))
+
+    def test_init_explicit_env_file(self):
+        custom = self.root / "custom.env"
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(ENV))):
+            result = self.cli("--env-file", custom, "init", "--from-stdin-json")
+        self.assertEqual(result["env_file"], str(custom))
+        self.assertEqual(config.read_env_file(custom), ENV)
+        self.assertFalse(config.global_env_path().exists())
+        with patch.object(config, "update_env_file") as write:
+            error = self.cli("--env-file", custom, "init", "--local", code=1)
+            self.assertIn("--env-file 与 --local 互斥", error["error"])
+            write.assert_not_called()
+
+    def test_doctor_remote(self):
+        replies = [{"code": 0, "data": {"balance": 0.01, "card_balance": 1}},
+                   {"code": 0, "data": {"remainPoint": 10, "remainCoins": 12, "currentTaskCounts": 0}}]
+        with patch.object(http, "api", side_effect=replies) as api:
+            report = self.cli("doctor", "--remote")
+        self.assertIn("balance_warning", report["providers"]["chenyu"])
+        self.assertEqual(report["providers"]["runninghub"]["remainPoint"], 10)
+        self.assertEqual(api.call_args_list[0].args[2], "/api/open/v2/balance/info")
+        self.assertEqual(api.call_args_list[1].args[2], "/uc/openapi/accountStatus")
+        self.assertFalse(self.data.exists())
+
+    def test_budget_gate_no_order(self):
+        flags = ("gen", "--out", self.out, "--prompt", TEXT)
+        with patch.object(http, "api") as api:
+            self.cli(*flags, code=2)
+            self.cli(*flags, "--max-points", 10, code=2)
+            self.cli(*flags, "--max-cny", 0.29, code=3)
+            self.cli(*flags, "--provider", "runninghub", "--max-cny", 1, code=2)
+            self.cli(*flags, "--upscale-2x", "--max-cny", 20, code=2)
+            self.cli(*flags, "--max-cny", "nan", code=1)
+            api.assert_not_called()
+        self.assertFalse(self.data.exists())
+
+    def test_batch_readonly_and_block(self):
+        self.write_batch({"out": "a.mp4"}, {"out": "b.mp4", "seconds": 99})
+        first = self.cli("preflight", "--batch", self.file, code=3)
+        self.assertEqual(first, self.cli("batch", "--file", self.file, "--dry-run", code=3))
+        self.assertEqual(first, self.cli("batch", "--file", self.file, "--max-cny", 10, code=3))
+        self.assertEqual(first["items"][0]["out"], str(self.root / "a.mp4"))
+        self.assertEqual(first["summary"]["blocked_count"], 1)
+        self.assertFalse(self.data.exists())
+
+    def test_batch_budget_and_failure(self):
+        self.write_batch(*[{"out": f"{i}.mp4"} for i in range(4)])
+        with patch.object(tasks, "execute", side_effect=[RuntimeError("failure"), {"actual_cny": 0.6}]) as call:
+            report = self.cli("batch", "--file", self.file, "--max-cny", 1, "--concurrency", 1, code=3)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(report["summary"], dict(delivered=1, skipped_budget=2, failed=1, reused=0,
+                                                 actual_cny=0.6, actual_points=0))
+
+    def test_inflight_reserve(self):
+        plan = self.plan()
+        args = argparse.Namespace(max_cny=.57, max_points=None, allow_unpriced=False)
+        budget = batch.Budget(args, [plan])
+        self.assertTrue(budget.reserve(plan["quote"]))
+        self.assertFalse(budget.reserve(plan["quote"]))
+        budget.settle(plan["quote"], {"actual_cny": 0})
+        self.assertFalse(budget.reserve(plan["quote"]))
+
+    def test_order_replay_and_cancel(self):
+        plan = self.plan()
+        key = plan["quote"]["task_key"]
+        with patch.object(http, "api", side_effect=http.Transient("lost")) as api:
+            with self.assertRaises(tasks.Conflict):
+                tasks.execute(self.cfg, key, plan=plan)
+            self.assertEqual(api.call_count, 1)
+        r = tasks.read(self.cfg, key)
+        self.assertEqual(r["state"], "ambiguous")
+        self.assertNotIn(ENV["CHENYU_API_KEY"], tasks.task_path(self.cfg, key).read_text())
+        with patch.object(chenyu, "submit", return_value="wfrun_fake") as submit, patch.object(
+                tasks, "wait_result", return_value={}):
+            self.cli("jobs", "resume", key)
+            self.assertEqual(submit.call_args.args[1]["idempotency_key"], r["submission_id"])
+        self.cli("jobs", "cancel", key, code=3)
+        with self.assertRaises(tasks.Conflict):
+            self.plan(prompt=TEXT + " abc")
+
+    def test_runninghub_claim_and_cancel(self):
+        flags = ("gen", "--provider", "runninghub", "--prompt", TEXT, "--out", self.out, "--max-points", 50)
+        with patch.object(http, "api", side_effect=TimeoutError) as api:
+            key = self.cli(*flags, code=3)["task_key"]
+            self.cli("jobs", "resume", key, code=3)
+            self.assertEqual(api.call_count, 1)
+        with patch.object(tasks, "wait_result", return_value={}):
+            self.cli("jobs", "resume", key, "--remote-task-id", "fake-id")
+        with patch.object(http, "api", return_value={"code": 0}):
+            result = self.cli("jobs", "cancel", key, "--reason", "Bearer secret")
+        self.assertEqual(result["state"], "cancelled")
+        self.assertNotIn("secret", result["reason"])
+
+    def test_graph_and_billing(self):
+        cfg = dict(ENV, RUNNINGHUB_WORKFLOW_ID_COMBAT="99")
+        self.assertEqual(runninghub.workflow_id(cfg, "jinyu-combat"), "99")
+        for spec in runninghub.load_registry()["workflows"].values():
+            self.assertIsNone(spec["workflow_id"])
+            graph = runninghub.build_workflow_graph(spec, prompt=TEXT, image_names=[], audio_names=[],
+                                                     seconds=5, aspect="16:9", seed=123, mystic_strength=.9)
+            self.assertEqual(graph["400"]["inputs"]["strength_model"], .9)
+        for field in ("consumePoint", "consumePoints", "chargedPoint"):
+            data = dict(fileType="mp4", fileUrl="https://example.invalid", consumePoints=3)
+            data[field] = 5
+            with patch.object(http, "api", return_value={"code": 0, "data": [data]}):
+                self.assertEqual(runninghub.poll("mock", {"remote_task_id": "1", "cny_per_point": .01})[2:], (.05, 5))
+
+    def test_redirect_and_paths(self):
+        with self.assertRaises(RuntimeError):
+            http.NoRedirect().redirect_request()
+        for url in ("http://example.org", "https://user@example.org", "https://example.org/?k=mock"):
+            with self.assertRaises(ValueError):
+                http.checked_url(url, "mock")
+        with self.assertRaises(ValueError):
+            tasks.read(self.cfg, "../outside")
+        self.out.write_bytes(b"existing")
+        staged = self.root / "tmp"
+        staged.write_bytes(b"new")
+        self.assertEqual(fsutil.publish_no_clobber(staged, self.out).name, "clip_v2.mp4")
+        self.assertEqual(self.out.read_bytes(), b"existing")
+
+    def test_ledger_deduplicates_and_filters(self):
+        r = dict(submission_id="demo", task_key="abc", provider="chenyu", tag="test", actual_cny=.3)
+        ledger.append(self.cfg, r)
+        ledger.append(self.cfg, r)
+        q = self.cli("ledger", "summary", "--tag", "test", "--since", "2020-01-01T00:00:00Z")
+        self.assertEqual(q["count"], 1)
+        self.assertEqual(q["by_provider"]["chenyu"]["actual_cny"], .3)
+        self.assertEqual(self.cli("ledger", "summary", "--provider", "runninghub")["count"], 0)
+
+    def test_package(self):
+        path = self.root / "test.zip"
+        report = pack_skillhub.build(path)
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), report["sha256"])
+        self.assertIn("manifest.json", report["files"])
+        self.assertFalse(any(s.startswith(("tools/", "tests/", "README")) for s in report["files"]))
+        manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
+        skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        for event in manifest["runEvents"]:
+            self.assertIn(event["key"], skill)
+
+    def clip(self):
+        path = self.root / "source.mp4"
+        subprocess.run([video.ffmpeg_bin(), "-v", "error", "-f", "lavfi", "-i", "color=s=96x64:r=24",
+                        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "0.916667",
+                        "-c:v", "libx264", "-c:a", "aac", str(path)], check=True, timeout=30)
+        return path
+
+    def test_video_binding_normalization_and_hash(self):
+        source = self.clip()
+        args = dict(prompt=REF + " <Video 1> <Audio 1>", videos=[str(source)], out=str(self.out))
+        plan = batch.prepare(self.cfg, args, "runninghub")
+        self.assertEqual(plan["quote"]["prompt_bindings"]["<Audio 1>"]["source"], "<Video 1>")
+        plan = batch.prepare(self.cfg, dict(args, mute_reference_video=True, prompt=REF), "runninghub")
+        with patch.object(http, "uploaded", return_value="uploaded.mp4") as upload:
+            record = dict(provider="runninghub", submission_id="test")
+            tasks.prepare_payload(plan, record, "mock")
+            self.assertTrue(upload.called)
+            source.write_bytes(b"changed")
+            with self.assertRaises(tasks.Conflict):
+                tasks.prepare_payload(plan, record, "mock")
+            self.assertEqual(upload.call_count, 1)
+
+    def test_end_to_end_offline_delivery_and_reuse(self):
+        source = self.clip()
+        self.out.write_bytes(b"old")
+        flags = ("gen", "--provider", "runninghub", "--width", 96, "--height", 64, "--seconds", .9,
+                 "--save-last-frame", "--prompt", TEXT, "--out", self.out, "--allow-unpriced")
+        responses = [{"code": 0, "data": {"taskId": "fake-id"}},
+                     {"code": 0, "data": [{"fileType": "mp4", "fileUrl": "unused", "chargedPoint": 7}]}]
+        with patch.object(http, "api", side_effect=responses) as api, patch.object(
+                http, "download", side_effect=lambda url, dst, key: shutil.copyfile(source, dst)):
+            result = self.cli(*flags)
+            self.assertEqual(result["verification"]["frames"], 22)
+            self.assertEqual(Path(result["artifact_path"]).name, "clip_v2.mp4")
+            self.assertTrue(Path(result["last_frame"]).is_file())
+            self.assertTrue(self.cli(*flags)["reused"])
+            self.assertEqual(api.call_count, 2)
+        self.assertEqual(self.cli("ledger", "summary")["actual_points"], 7)
+
+    def test_batch_recover_and_reuse_without_new_spend(self):
+        self.write_batch({"out": "a.mp4"}, {"out": "b.mp4"})
+        plans, _ = batch.load(self.cfg, self.file)
+        destination = self.root / "a.mp4"
+        destination.write_bytes(b"existing")
+        for index, plan in enumerate(plans):
+            with tasks.task_lock(self.cfg, plan["quote"]["task_key"]):
+                record = tasks.reserve(self.cfg, plan, None)
+                if index == 0:
+                    tasks.save(self.cfg, record, "delivered", artifact_path=str(destination))
+                else:
+                    tasks.save(self.cfg, record, "submitted", remote_task_id="wfrun_pending")
+        self.assertEqual(self.cli("preflight", "--batch", self.file)["summary"]["estimated_total_cny"], 0)
+        with patch.object(chenyu, "submit") as submit, patch.object(tasks, "wait_result", return_value={
+                "state": "delivered", "actual_cny": .2}) as wait:
+            result = self.cli("batch", "--file", self.file, "--max-cny", 0)
+            submit.assert_not_called()
+            wait.assert_called_once()
+        self.assertEqual(result["summary"]["reused"], 1)
+        self.assertEqual(result["summary"]["delivered"], 1)
+
+    def test_concurrent_budget_reservation(self):
+        import threading
+        gate = threading.Barrier(2)
+        self.write_batch(*[{"out": f"shot_{i}.mp4"} for i in range(5)])
+
+        def deliver(*args, **kwargs):
+            gate.wait(timeout=5)
+            return {"actual_cny": .31}
+
+        with patch.object(tasks, "execute", side_effect=deliver) as execute:
+            report = self.cli("batch", "--file", self.file, "--max-cny", .60, "--concurrency", 3, code=3)
+        self.assertEqual(execute.call_count, 2)
+        self.assertEqual(report["summary"]["skipped_budget"], 3)
+        self.assertEqual(report["summary"]["actual_cny"], .62)
+
+    def test_failed_download_fetch_preserves_original_charge(self):
+        source = self.clip()
+        flags = ("gen", "--provider", "runninghub", "--width", 96, "--height", 64, "--seconds", .9,
+                 "--prompt", TEXT, "--out", self.out, "--allow-unpriced")
+        with patch.object(runninghub, "submit", return_value="fake-id") as submit, patch.object(
+                runninghub, "poll", side_effect=[("succeeded", "unused", None, 8),
+                                                 ("succeeded", "unused", None, None)]):
+            with patch.object(http, "download", side_effect=OSError("断网")):
+                name = self.cli(*flags, code=1)["task_key"]
+            self.assertFalse(self.out.exists())
+            self.assertEqual(tasks.read(self.cfg, name)["state"], "submitted")
+            with patch.object(http, "download", side_effect=lambda url, dst, key: shutil.copyfile(source, dst)):
+                self.assertEqual(self.cli("jobs", "fetch", name)["actual_points"], 8)
+            submit.assert_called_once()
+        result = self.cli("ledger", "summary")
+        self.assertEqual((result["count"], result["actual_points"]), (1, 8))
+
+    def test_batch_unpriced_and_points(self):
+        self.file.write_text(json.dumps([dict(out="a.mp4", prompt=TEXT, steps=10),
+                                         dict(out="b.mp4", prompt=TEXT, steps=12)]), encoding="utf-8")
+        flags = ("batch", "--file", self.file, "--max-points", 42)
+        with patch.object(tasks, "execute", return_value={"actual_points": 8}) as run:
+            self.cli(*flags, code=2)
+            run.assert_not_called()
+            summary = self.cli(*flags, "--allow-unpriced", code=3)["summary"]
+            run.assert_called_once()
+        self.assertEqual((summary["delivered"], summary["skipped_budget"]), (1, 1))
+
+    def test_corrupt_contract(self):
+        info = video.default_ffprobe(self.clip())
+        for field, value in (("nb_frames", "23"), ("avg_frame_rate", "30/1"), ("width", 100)):
+            with self.subTest(field=field), patch.dict(info["streams"][0], {field: value}):
+                with self.assertRaises(video.ArtifactContractError):
+                    video.verify_runninghub_video(info, workflow="jinyu-hybrid", width=96, height=64,
+                                                  expected_frames=22)
+        with patch.dict(info["streams"][1], channels=1):
+            with self.assertRaises(video.ArtifactContractError):
+                video.verify_chenyu_video(info, workflow="jinyu-hybrid", expected_frames=22)
+
+    def test_runninghub_failed_without_data(self):
+        for index, reply in enumerate(({"code": 805}, {"code": 805, "data": None})):
+            flags = ("gen", "--provider", "runninghub", "--prompt", TEXT, "--out",
+                     self.root / f"failed-{index}.mp4", "--max-points", 50)
+            with self.subTest(reply=reply), patch.object(runninghub, "submit", side_effect=["first", "second"]) as submit, \
+                    patch.object(http, "api", return_value=reply):
+                key = self.cli(*flags, code=1)["task_key"]
+                self.assertEqual(tasks.read(self.cfg, key)["state"], "failed")
+                with patch.object(tasks, "wait_result", return_value={}):
+                    self.cli(*flags, "--force-new")
+                self.assertEqual(submit.call_count, 2)
+                self.assertEqual(tasks.read(self.cfg, key)["remote_task_id"], "second")
+
+    def test_poll_nullable_outputs(self):
+        record = {"remote_task_id": "mock", "workflow": "jinyu-hybrid"}
+        for data in (None, [], {}):
+            with self.subTest(data=data), patch.object(http, "api", return_value={"code": 0, "data": data}):
+                self.assertIsNone(runninghub.poll("mock", record))
+        name = self.plan()["spec"]["output_key"]
+        url = "https://example.invalid/video.mp4"
+        for fields, expected in [
+            ({"candidate_output_manifest": None, "outputs": {name: [url]}}, url),
+            ({"outputs": None}, None),
+            ({"outputs": {name: None}}, None),
+        ]:
+            data = dict(run_status="succeeded", settlement_status="settled", final_amount=.31, **fields)
+            with self.subTest(fields=fields), patch.object(http, "api", return_value={"code": 0, "data": data}):
+                self.assertEqual(chenyu.poll("mock", record), ("succeeded", expected, .31, None))
+
+    def test_poll_invalid_containers(self):
+        record = {"remote_task_id": "mock", "workflow": "jinyu-hybrid"}
+        name = self.plan()["spec"]["output_key"]
+        for provider, code, data, field in [
+            (runninghub, 805, "failed", "data"),
+            (runninghub, 0, {"fileType": "mp4"}, "data"),
+            (runninghub, 0, ["bad"], "data"),
+            (chenyu, 0, [], "data"),
+            (chenyu, 0, {"run_status": "succeeded", "outputs": []}, "outputs"),
+            (chenyu, 0, {"run_status": "succeeded", "outputs": {name: "https://invalid"}}, "outputs"),
+            (chenyu, 0, {"run_status": "succeeded", "candidate_output_manifest": ["bad"]}, "清单项"),
+        ]:
+            with self.subTest(code=code, data=data), patch.object(http, "api", return_value={"code": code, "data": data}):
+                with self.assertRaisesRegex(ValueError, field):
+                    provider.poll("mock", record)
+
+    def test_fetch_late_settlement(self):
+        plan = self.plan()
+        key = plan["quote"]["task_key"]
+        with tasks.task_lock(self.cfg, key):
+            record = tasks.reserve(self.cfg, plan, None)
+            tasks.save(self.cfg, record, "submitted", remote_task_id="wfrun_pending")
+        data = {"run_status": "succeeded", "outputs": {plan["spec"]["output_key"]: ["fake"]}}
+        replies = [{"code": 0, "data": data},
+                   {"code": 0, "data": dict(data, settlement_status="settled", final_amount=.32)}]
+        path = self.data / "ledger/usage.jsonl"
+        with patch.object(http, "api", side_effect=replies), patch.object(
+                tasks, "deliver", side_effect=[OSError("断网"), {}]):
+            self.cli("jobs", "fetch", key, code=1)
+            first, = ledger.rows(path)
+            self.assertIsNone(first["actual_cny"])
+            self.cli("jobs", "fetch", key)
+        updated, = ledger.rows(path)
+        self.assertEqual(updated, dict(first, actual_cny=.32))
+        summary = self.cli("ledger", "summary")
+        self.assertEqual((summary["count"], summary["actual_cny"]), (1, .32))
+
+    def test_ledger_late_points(self):
+        record = dict(provider="runninghub", submission_id="mock", actual_cny=.1)
+        ledger.append(self.cfg, record)
+        ledger.append(self.cfg, dict(record, actual_cny=.2, actual_points=0, remote_task_id="task"))
+        row, = ledger.rows(self.data / "ledger/usage.jsonl")
+        self.assertEqual((row["actual_cny"], row["actual_points"], row["remote_task_id"]), (.1, 0, "task"))
+
+    def test_chenyu_order_and_settlement(self):
+        plan = self.plan()
+        spec = plan["spec"]
+        body = chenyu.payload(plan, {"images": [], "audios": []}, "order")
+        self.assertEqual(body["workflow_id"], "wf_f8b8f8ee12000cebc6bf")
+        self.assertEqual(body["revision_id"], "wfr_3f4854bfbe9bb02c9879")
+        self.assertEqual(body["inputs"][spec["nodes"]["seconds"]], 5)
+        replies = [
+            {"code": 0, "data": {"run_order_id": "wfrun_mock"}},
+            {"code": 0, "data": {"run_status": "queued"}},
+            {"code": 0, "data": {"run_status": "succeeded", "outputs": {spec["output_key"]: ["fake"]}}},
+            {"code": 0, "data": {"run_status": "succeeded", "settlement_status": "settled", "final_amount": .32}},
+        ]
+        with patch.object(http, "api", side_effect=replies), patch.object(tasks.time, "sleep"), patch.object(
+                tasks, "deliver", return_value={}) as deliver:
+            tasks.execute(self.cfg, plan["quote"]["task_key"], plan=plan)
+            self.assertEqual(deliver.call_args.args[2], "fake")
+        self.assertEqual(self.cli("ledger", "summary")["actual_cny"], .32)
+
+    def test_rate_and_workflow_override(self):
+        env = dict(ENV, RUNNINGHUB_CNY_PER_POINT="0.01", RUNNINGHUB_WORKFLOW_ID_HYBRID="6789")
+        self.cfg = config.load_config(cwd=self.root, data_dir=self.data, environ=env)
+        plan = batch.prepare(self.cfg, {"out": str(self.out), "prompt": TEXT}, "runninghub")
+        self.assertEqual(plan["spec"]["workflow_id"], "6789")
+        self.assertEqual(plan["quote"]["estimated_cny"], .426)
+        self.cli("gen", "--provider", "runninghub", "--prompt", TEXT, "--out", self.out,
+                 "--max-cny", .4, "--max-points", 100, code=3)
