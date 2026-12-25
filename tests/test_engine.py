@@ -115,6 +115,84 @@ class Offline(unittest.TestCase):
             self.assertIn("--env-file 与 --local 互斥", error["error"])
             write.assert_not_called()
 
+    def test_init_from_json_file_and_sandbox_relative_data_dir(self):
+        project = self.root / "project"
+        other_cwd = self.root / "other"
+        project.mkdir()
+        other_cwd.mkdir()
+        env_path = project / ".env"
+        config.update_env_file(env_path, {"RUNNINGHUB_API_KEY": "keep-existing"})
+        payload_file = self.root / "init-secret.json"
+        payload = {"CHENYU_API_KEY": "new-key#with-hash", "YC_H3_DATA_DIR": ".yc-h3-engine"}
+        payload_file.write_text(json.dumps(payload), encoding="utf-8")
+        result = self.cli("--env-file", env_path, "init", "--from-json-file", payload_file, "--update")
+        self.assertEqual(result["env_file"], str(env_path))
+        saved = config.read_env_file(env_path)
+        self.assertEqual(saved["RUNNINGHUB_API_KEY"], "keep-existing")
+        self.assertEqual(saved["CHENYU_API_KEY"], "new-key#with-hash")
+        self.assertEqual(saved["YC_H3_DATA_DIR"], ".yc-h3-engine")
+        self.cli("init", "--from-stdin-json", "--from-json-file", payload_file, code=1)
+        self.cli("init", "--from-stdin-json", "--from-json-file", "", code=1)
+        self.cli("init", "--from-json-file", "", code=1)
+        self.cli("init", "--from-json-file", project, code=1)
+        bad_json = self.root / "bad.json"
+        bad_json.write_text('{"CHENYU_API_KEY": "leak-secret-token"', encoding="utf-8")
+        err = self.cli("init", "--from-json-file", bad_json, code=1)
+        self.assertNotIn("leak-secret-token", err["error"])
+        with patch.object(sys, "stdin", io.StringIO('{"CHENYU_API_KEY": "leak-stdin"')):
+            err2 = self.cli("init", "--from-stdin-json", code=1)
+        self.assertNotIn("leak-stdin", err2["error"])
+        if os.name != "nt":
+            link = self.root / "link.json"
+            link.symlink_to(payload_file)
+            self.cli("init", "--from-json-file", link, code=1)
+        # Local init flow in sandboxed project directory.
+        sandbox_dir = self.root / "sandbox"
+        sandbox_dir.mkdir()
+        old_cwd = Path.cwd()
+        try:
+            os.chdir(sandbox_dir)
+            local_res = self.cli("init", "--local", "--from-json-file", payload_file, "--update")
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(Path(local_res["env_file"]).resolve(), (sandbox_dir / ".env").resolve())
+        self.assertEqual(config.read_env_file(sandbox_dir / ".env")["YC_H3_DATA_DIR"], ".yc-h3-engine")
+        # Simulate unreadable home dir and loading project .env from project cwd or another cwd.
+        real_read = config.read_env_file
+        def deny_global(path):
+            if Path(path) == config.global_env_path():
+                raise PermissionError("denied")
+            return real_read(path)
+        with patch.object(config, "read_env_file", side_effect=deny_global):
+            cfg_local = config.load_config(cwd=project, environ={})
+            cfg = config.load_config(cwd=other_cwd, env_file=env_path, environ={})
+        self.assertEqual(cfg_local.data_dir, (project / ".yc-h3-engine").resolve())
+        self.assertEqual(cfg.data_dir, (project / ".yc-h3-engine").resolve())
+        self.assertEqual(cfg.get("CHENYU_API_KEY"), "new-key#with-hash")
+        # Priority across environ, global .env, local .env, explicit --env-file and --data-dir.
+        config.update_env_file(config.global_env_path(), {"YC_H3_DATA_DIR": "global-state"}, overwrite=True)
+        cfg_env_override = config.load_config(cwd=other_cwd, environ={"YC_H3_DATA_DIR": "env-state"})
+        self.assertEqual(cfg_env_override.data_dir, (config.global_env_path().parent / "global-state").resolve())
+        cfg_explicit_global = config.load_config(cwd=project, env_file=config.global_env_path(), environ={})
+        self.assertEqual(cfg_explicit_global.data_dir, (config.global_env_path().parent / "global-state").resolve())
+        cfg_cli_dir = config.load_config(cwd=other_cwd, env_file=env_path, data_dir="cli-state", environ={})
+        self.assertEqual(cfg_cli_dir.data_dir, (other_cwd / "cli-state").resolve())
+        # Missing home dir must not crash initial doctor / load_config even before YC_H3_DATA_DIR is set.
+        with patch.object(Path, "home", side_effect=RuntimeError("no home")), patch.object(
+                config, "global_env_path", side_effect=RuntimeError("no home")):
+            cfg_no_home = config.load_config(cwd=other_cwd, environ={})
+            self.assertEqual(cfg_no_home.data_dir, (other_cwd / ".yc-h3-engine").resolve())
+            stdout = io.StringIO()
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(other_cwd)
+                with contextlib.redirect_stdout(stdout):
+                    code = h3.main(["doctor", "--json"])
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(code, 0, stdout.getvalue())
+            self.assertEqual(json.loads(stdout.getvalue())["data_dir"], str((other_cwd / ".yc-h3-engine").resolve()))
+
     def test_doctor_remote(self):
         replies = [{"code": 0, "data": {"balance": 0.01, "card_balance": 1}},
                    {"code": 0, "data": {"remainPoint": 10, "remainCoins": 12, "currentTaskCounts": 0}}]

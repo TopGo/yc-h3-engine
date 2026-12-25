@@ -13,10 +13,10 @@ compatibility: Windows 10/11、macOS 或 Linux，Python 3.10+ 标准库，ffmpeg
 
 始终使用当前 Skill 目录的 `python3 <skill_dir>/scripts/h3.py ...`。把占位符换成实际绝对路径，含空格的路径加引号。工作目录保持在用户项目内。Windows 可用 `py -3`，确认版本至少 3.10。
 
-- 从 [Python](https://www.python.org/downloads/) 安装 Python 以执行脚本。从 [FFmpeg](https://ffmpeg.org/download.html) 安装含 ffmpeg、ffprobe、libx264 与 AAC 的构建，加入 PATH。用于探测、规范化、全片解码和末帧提取。需要读素材、写输出和本地数据目录的权限。
-- 选择[晨羽](https://www.chenyu.cn)按次工作流或 [RunningHub](https://www.runninghub.cn) Plus。账户需有 API 权限及相应余额。登录后开通 API Key，按[晨羽配置](references/chenyu.md)设置 CHENYU_API_KEY，或按 [RunningHub 配置](references/runninghub.md)设置 RUNNINGHUB_API_KEY 与自己的 RUNNINGHUB_WORKFLOW_ID。生成会向选定平台上传提示词与素材、创建计费任务、查询和下载结果，请先确认用户有权使用并允许上传。
-- 让用户在本机私密终端运行 `init`，密钥输入不回显。不要索取聊天明文、打印 .env 或将密钥放入命令行。默认写入 `~/.yc-h3-engine/.env`，`--local` 写当前目录，`--update` 更新已有键。自动化可经安全标准输入传 `init --from-stdin-json`，键为环境变量名。
-- 逐键优先级为全局参数 `--env-file`、当前目录 .env、用户目录 ~/.yc-h3-engine/.env、进程环境。全局参数放在子命令前。断点和流水默认存在 ~/.yc-h3-engine，可用 `--data-dir` 或 YC_H3_DATA_DIR 指定，恢复时沿用。默认顺位 YC_H3_PROVIDER_ORDER 为 chenyu,runninghub。
+- 需 Python 3.10+ 与含 ffmpeg、ffprobe、libx264、AAC 的 FFmpeg。`doctor` 发现缺少 FFmpeg 时，先征得用户同意再由 Agent 协助安装（macOS 用 `brew install ffmpeg`，Windows 用 `winget install -e --id Gyan.FFmpeg --accept-source-agreements --accept-package-agreements` 并刷新当前会话 PATH 或重启终端后再复检 `doctor`）；失败或缺少 Python 时再引导从 [Python](https://www.python.org/downloads/)、[FFmpeg](https://ffmpeg.org/download.html) 官网安装并加入 PATH。用于探测、规范化、全片解码和末帧提取。需要读素材、写输出和本地数据目录的权限。
+- 选择[晨羽](https://www.chenyu.cn)按次工作流或 [RunningHub](https://www.runninghub.cn) Plus。账户需有 API 权限及相应余额。登录后开通 API Key，按[晨羽配置](references/chenyu.md)准备 CHENYU_API_KEY，或按 [RunningHub 配置](references/runninghub.md)准备 RUNNINGHUB_API_KEY 与自己的 RUNNINGHUB_WORKFLOW_ID。生成会向选定平台上传提示词与素材、创建计费任务、查询和下载结果，请先确认用户有权使用并允许上传。
+- 未配置渠道时，用户可直接把密钥（RunningHub 另含纯数字副本 ID）发给 Agent 代写入，也可自行在终端运行 `init`（不回显，默认写 `~/.yc-h3-engine/.env`，`--local` 写当前目录，`--update` 更新已有键）。Agent 代写入时：仅将本次新提供的键值写成 JSON 放入**系统临时目录**（勿放项目目录），调用 `python3 <skill_dir>/scripts/h3.py init --from-json-file <临时JSON路径> --update`（按需加 `--local` 或全局 `--env-file`），**无论成败立即删除该临时文件**；自动化脚本也可经安全标准输入传 `init --from-stdin-json`。严禁读取已有 `.env` 明文、把密钥拼进命令行参数、打印 `.env` 或在回复中复述明文，并提醒用户聊天留痕可在需要时到平台轮换。写入后跑 `doctor --json`（必要时加 `--remote`）核验。
+- 逐键优先级为全局参数 `--env-file`、当前目录 .env、用户目录 ~/.yc-h3-engine/.env、进程环境。全局参数放在子命令前。断点和流水默认存在 ~/.yc-h3-engine，可用 `--data-dir` 或 `YC_H3_DATA_DIR` 指定（写在 `.env` 中的相对路径按该 `.env` 所在目录解析），恢复时沿用。若当前环境无权访问用户主目录，改用 `init --local --from-json-file <临时JSON> --update` 并在该 JSON 中一并写入 `"YC_H3_DATA_DIR": ".yc-h3-engine"`，提醒勿将 `.env` 与 `.yc-h3-engine/` 提交到版本库。默认顺位 YC_H3_PROVIDER_ORDER 为 chenyu,runninghub。
 
 ```sh
 python3 <skill_dir>/scripts/h3.py doctor --json
@@ -27,18 +27,18 @@ python3 <skill_dir>/scripts/h3.py doctor --json
 ## 2. 先预检报价
 
 ```sh
-python3 <skill_dir>/scripts/h3.py preflight --provider chenyu --prompt-file shot.txt --image cast.png --out shot.mp4 --json
+python3 <skill_dir>/scripts/h3.py preflight --provider chenyu --prompt-file prompts/shot.txt --image assets/images/cast.png --out assets/clips/shot.mp4 --json
 python3 <skill_dir>/scripts/h3.py preflight --batch batch.json --json
 ```
 
-只读。按[批次格式](references/prompt-validation.md)准备清单。无素材推断 t2v，有素材推断 r2v。单图同样走 r2v。默认文戏 jinyu-hybrid，武打选 jinyu-combat。向用户展示通道、跳过原因、素材绑定、帧数、警告、估价及未定价项。单镜或整批 preflight 无阻断项并向用户展示报价时上报 `preflight_passed`。
+只读。已有项目沿用原结构，不强搬素材；新建项目或整理批次时，默认按[推荐布局与清单格式](references/prompt-validation.md)组织（`prompts/`、`batch.json`、`assets/{images,audio,videos,clips}/`）。单镜命令若用户未指定输出路径，由 Agent 默认传入 `--out assets/clips/<名称>.mp4`，并保持 `preflight` 与 `gen` 使用同一 `--out`。无素材推断 t2v，有素材推断 r2v。单图同样走 r2v。默认文戏 jinyu-hybrid，武打选 jinyu-combat。向用户展示通道、跳过原因、素材绑定、帧数、警告、估价及未定价项。单镜或整批 preflight 无阻断项并向用户展示报价时上报 `preflight_passed`。
 
 ## 3. 确认后执行
 
 须由用户确认本次范围、渠道、报价与预算。固定已确认的参数，改动后重新报价。按确认币种传 `--max-cny` 或 `--max-points`。未定价项另需用户明确授权 `--allow-unpriced`。下列为示例，金额不代表授权。
 
 ```sh
-python3 <skill_dir>/scripts/h3.py gen --provider chenyu --prompt-file shot.txt --image cast.png --out shot.mp4 --max-cny 0.4 --json
+python3 <skill_dir>/scripts/h3.py gen --provider chenyu --prompt-file prompts/shot.txt --image assets/images/cast.png --out assets/clips/shot.mp4 --max-cny 0.4 --json
 python3 <skill_dir>/scripts/h3.py batch --file batch.json --max-points 100 --concurrency 2 --json
 ```
 

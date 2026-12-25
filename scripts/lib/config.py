@@ -159,38 +159,62 @@ def load_config(
     """Merge independent config sources by key without creating anything."""
     working_dir = Path(cwd or Path.cwd()).expanduser().resolve()
     environment = dict(os.environ if environ is None else environ)
-    layers = [environment]
-    env_files = []
+    layers: list[tuple[Mapping[str, str], Path]] = [(environment, working_dir)]
+    env_files: list[Path] = []
+    try:
+        global_candidate: Path | None = global_env_path()
+    except (RuntimeError, OSError):
+        global_candidate = None
     explicit = working_dir / Path(env_file).expanduser() if env_file is not None else None
-    for candidate, required in (
-        (global_env_path(), False), (working_dir / ".env", False), (explicit, True),
+    for candidate, required, allow_denied in (
+        (global_candidate, False, True), (working_dir / ".env", False, False), (explicit, True, False),
     ):
         if candidate is None:
             continue
         try:
             layer = read_env_file(candidate)
+            absolute = candidate.resolve()
         except FileNotFoundError:
             if required:
                 raise FileNotFoundError("未找到 --env-file 指定的 .env") from None
             continue
-        absolute = candidate.resolve()
+        except PermissionError:
+            if not allow_denied:
+                raise
+            continue
         if absolute in env_files:
             previous = env_files.index(absolute)
             env_files.pop(previous)
             layers.pop(previous + 1)
         env_files.append(absolute)
-        layers.append(layer)
+        layers.append((layer, absolute.parent))
 
-    values = {key: value for layer in layers for key, value in layer.items() if value.strip()}
-    selected_dir = data_dir if data_dir is not None else values.get("YC_H3_DATA_DIR")
-    root = (working_dir / Path(selected_dir).expanduser()).resolve() if selected_dir is not None else default_data_dir().resolve()
-    return EngineConfig(root, working_dir, tuple(env_files), MappingProxyType(values), _secret_values(layers))
+    values: dict[str, str] = {}
+    data_dir_base = working_dir
+    for layer, base in layers:
+        for key, value in layer.items():
+            if value.strip():
+                values[key] = value
+                if key == "YC_H3_DATA_DIR":
+                    data_dir_base = base
+    if data_dir is not None:
+        root = (working_dir / Path(data_dir).expanduser()).resolve()
+    elif (selected_dir := values.get("YC_H3_DATA_DIR")) is not None:
+        root = (data_dir_base / Path(selected_dir).expanduser()).resolve()
+    else:
+        try:
+            root = default_data_dir().resolve()
+        except (RuntimeError, OSError):
+            root = (working_dir / ".yc-h3-engine").resolve()
+    return EngineConfig(root, working_dir, tuple(env_files), MappingProxyType(values),
+                        _secret_values(layer for layer, _ in layers))
 
 
 PROVIDERS = ("chenyu", "runninghub")
 FIELDS = ("CHENYU_API_KEY", "RUNNINGHUB_API_KEY", "RUNNINGHUB_WORKFLOW_ID",
           "RUNNINGHUB_CNY_PER_POINT", "YC_H3_PROVIDER_ORDER")
 OPTIONAL = ("RUNNINGHUB_WORKFLOW_ID_HYBRID", "RUNNINGHUB_WORKFLOW_ID_COMBAT",
+            "YC_H3_DATA_DIR",
             "YC_H3_CHENYU_MAX_CONCURRENCY", "YC_H3_CHENYU_MAX_INFLIGHT",
             "YC_H3_RUNNINGHUB_MAX_CONCURRENCY")
 
@@ -213,13 +237,32 @@ def api_key(cfg, provider):
 def initialize(args):
     import getpass
     import sys
-    if args.from_stdin_json:
-        data = json.load(sys.stdin)
+    json_file = getattr(args, "from_json_file", None)
+    if json_file is not None:
+        if not str(json_file).strip():
+            raise ValueError("未找到 --from-json-file 指定的 JSON 文件")
+        source = Path(json_file).expanduser()
+        if source.is_symlink():
+            raise ValueError("JSON 配置文件不能是符号链接")
+        if not source.is_file():
+            raise ValueError("未找到 --from-json-file 指定的 JSON 文件")
+        try:
+            raw = source.read_bytes().decode("utf-8-sig")
+            data = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError("JSON 配置文件格式无效，须为 UTF-8 JSON 对象") from None
+        if not isinstance(data, dict) or set(data) - set(FIELDS + OPTIONAL):
+            raise ValueError("JSON 配置只接受支持的环境变量组成的 JSON 对象")
+    elif args.from_stdin_json:
+        try:
+            data = json.load(sys.stdin)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError("stdin JSON 格式无效") from None
         if not isinstance(data, dict) or set(data) - set(FIELDS + OPTIONAL):
             raise ValueError("stdin 只接受支持的环境变量组成的 JSON 对象")
     else:
         if not sys.stdin.isatty():
-            raise ValueError("请在终端运行，或使用 --from-stdin-json")
+            raise ValueError("请在终端运行，或使用 --from-json-file / --from-stdin-json")
         data = {}
         for name in FIELDS:
             read = getpass.getpass if is_secret_key(name) else input

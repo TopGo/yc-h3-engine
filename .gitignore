@@ -19,6 +19,7 @@ build/
 *.egg-info/
 
 # Local runtime state & media outputs
+.yc-h3-engine/
 .state/
 .tasks/
 ledger/

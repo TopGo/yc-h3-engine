@@ -36,6 +36,7 @@ def parser():
     init = command(commands, "init")
     for option in ("local", "update", "from-stdin-json"):
         init.add_argument("--" + option, action="store_true")
+    init.add_argument("--from-json-file")
     doctor = command(commands, "doctor", True)
     doctor.add_argument("--remote", action="store_true")
     check = command(commands, "preflight", True)
@@ -165,6 +166,8 @@ def main(argv=None):
         if args.command == "init":
             if args.env_file is not None and args.local:
                 raise ValueError("--env-file 与 --local 互斥")
+            if args.from_stdin_json and args.from_json_file is not None:
+                raise ValueError("--from-stdin-json 与 --from-json-file 互斥")
             result, code = config.initialize(args), 0
         else:
             cfg = config.load_config(env_file=args.env_file, data_dir=args.data_dir)
