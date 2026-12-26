@@ -5,22 +5,34 @@
   "source": "生财 SkillHub",
   "url": "https://scys.com/skillhub/skills/skl_yc-h3-engine",
   "displayName": "YC - MiniMax H3 视频生成",
-  "description": "用晨羽或 RunningHub 生成 MiniMax H3 视频，支持离线预检报价、并发批跑与预算软顶、断线续拉和自动验片。",
+  "description": "用晨羽按次或 RunningHub Plus 生成 MiniMax H3 视频，提供离线预检报价、预算软顶并发批跑、断线续拉防重扣和 FFmpeg 自动验片交付。",
   "examplePrompts": [
-    "我有一段 H3 提示词和两张参考图，帮我看看能不能生成，先报个价。",
-    "帮我核对这批分镜的图和配音有没有绑错，算算大概要多少积分。",
-    "按刚确认的清单用晨羽并发跑，预算两元，超过就别再发新单。",
-    "刚才断网了，帮我把已经提交的视频取回来，别重复扣费。"
+    "我有一段写好的 H3 提示词和两张参考图，先帮我检查素材绑定对不对、用晨羽生成大概要多少钱。",
+    "帮我预检这个 batch.json 分镜清单，核对每个镜头的图和配音，算一下跑 RunningHub 总共要多少积分。",
+    "按刚才确认的清单用晨羽并发出片，总预算控制在 2 元以内，超了就别再发新单。",
+    "刚才生成到一半断网了，帮我查一下已经提交的订单并把成片取回来，千万别重复扣费。"
   ],
   "itCanHelpYou": [
-    "提交前核对素材编号、时长和通道限制，查看每镜与整批估价",
-    "按预算控制并发发单，跳过已交付镜头",
-    "断线后续拉原单，验片后保留成片和费用流水"
+    "提交前免费核对 H3 提示词结构、时间切点、素材编号与通道限制，输出单镜和整批估价",
+    "按人民币或积分预算软顶并发批跑，自动跳过已交付镜头且永不自动重提失败单",
+    "断线后按断点续拉原单，成片经 FFmpeg 双流验片后原子落盘并记录费用流水"
   ],
   "dependsOn": [],
   "runEvents": [
-    {"key":"env_ready","name":"环境与渠道就绪","when":"doctor 检查通过且至少一个视频渠道配置可用时"},
-    {"key":"preflight_passed","name":"预检与报价通过","when":"单镜或整批 preflight 无阻断项并向用户展示报价时"},
-    {"key":"video_delivered","name":"成片验片交付","when":"单镜 gen 或批跑 batch 至少有一条成片通过 FFmpeg 验片落盘时"}
+    {
+      "key": "env_ready",
+      "name": "环境与渠道就绪",
+      "when": "doctor 检查通过且至少一个视频渠道配置可用时"
+    },
+    {
+      "key": "preflight_passed",
+      "name": "预检与报价通过",
+      "when": "单镜或整批 preflight 无阻断项并向用户展示报价时"
+    },
+    {
+      "key": "video_delivered",
+      "name": "成片验片交付",
+      "when": "单镜 gen 或批跑 batch 至少有一条新成片通过 FFmpeg 验片落盘时（纯复用不触发）"
+    }
   ]
 }

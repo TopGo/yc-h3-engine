@@ -1,56 +1,104 @@
 ---
 name: yc-h3-engine
-description: 用已有的 MiniMax H3 提示词和参考素材，通过晨羽或 RunningHub 生成视频。适用于预检报价、单镜或批量生成、恢复订单和验片交付。
-compatibility: Windows 10/11、macOS 或 Linux，Python 3.10+ 标准库，ffmpeg 与 ffprobe，至少一个已开通的云端渠道
+description: 用已有的 MiniMax H3 提示词和参考素材（图/音/视频），通过晨羽按次或 RunningHub Plus 执行视频生成。凡涉及 H3 视频离线预检与报价、单镜或批量并发出片、预算软顶控费、断网后恢复或取回已提交订单、以及查询 H3 生成费用流水时使用。不负责从零写 H3 提示词（请转官方 h3-prompt-writing），也不做真人换人或后期剪辑。
+compatibility: Windows 10/11、macOS 或 Linux；Python 3.10+ 标准库；ffmpeg 与 ffprobe；至少一个已开通 API 权限的云端渠道（晨羽或 RunningHub）
 ---
 本 Skill 会上报运行进度：运行前先读 scys.com/skillhub/llms/run-report.md，按其中规则上报开始、完成和失败；本包 manifest.json 声明了 runEvents 时，按各项 when 在对应时机上报
 
-# MiniMax H3 视频生成
+# MiniMax H3 视频生成执行引擎
 
-上报只记录进度，禁止包含用户输入、路径、产物、凭据、个人信息或报错正文。仅负责执行。若还没有规范提示词，先引导用户安装 [MiniMax 官方 h3-prompt-writing](https://github.com/MiniMax-AI/MiniMax-H3/tree/main/.agents/skills/h3-prompt-writing)，再按[校验说明](references/prompt-validation.md)核对。
+本 Skill 仅负责**执行与交付**（预检报价 → 预算控制生成 → 断线续拉 → FFmpeg 自动验片），不负责写 H3 提示词。如果用户还没有规范的 H3 提示词，先引导安装 [MiniMax 官方 `h3-prompt-writing`](https://github.com/MiniMax-AI/MiniMax-H3/tree/main/.agents/skills/h3-prompt-writing)，写好后再回到这里执行。
 
-## 1. 核对环境与权限
+运行上报只记录阶段进度，严禁夹带用户输入、本地路径、产物、密钥、个人信息或报错正文。
 
-始终使用当前 Skill 目录的 `python3 <skill_dir>/scripts/h3.py ...`。把占位符换成实际绝对路径，含空格的路径加引号。工作目录保持在用户项目内。Windows 可用 `py -3`，确认版本至少 3.10。
+## 命令调用约定与参考文档
 
-- 需 Python 3.10+ 与含 ffmpeg、ffprobe、libx264、AAC 的 FFmpeg。`doctor` 发现缺少 FFmpeg 时，先征得用户同意再由 Agent 协助安装（macOS 用 `brew install ffmpeg`，Windows 用 `winget install -e --id Gyan.FFmpeg --accept-source-agreements --accept-package-agreements` 并刷新当前会话 PATH 或重启终端后再复检 `doctor`）；失败或缺少 Python 时再引导从 [Python](https://www.python.org/downloads/)、[FFmpeg](https://ffmpeg.org/download.html) 官网安装并加入 PATH。用于探测、规范化、全片解码和末帧提取。需要读素材、写输出和本地数据目录的权限。
-- 选择[晨羽](https://www.chenyu.cn)按次工作流或 [RunningHub](https://www.runninghub.cn) Plus。账户需有 API 权限及相应余额。登录后开通 API Key，按[晨羽配置](references/chenyu.md)准备 CHENYU_API_KEY，或按 [RunningHub 配置](references/runninghub.md)准备 RUNNINGHUB_API_KEY 与自己的 RUNNINGHUB_WORKFLOW_ID。生成会向选定平台上传提示词与素材、创建计费任务、查询和下载结果，请先确认用户有权使用并允许上传。
-- 未配置渠道时，用户可直接把密钥（RunningHub 另含纯数字副本 ID）发给 Agent 代写入，也可自行在终端运行 `init`（不回显，默认写 `~/.yc-h3-engine/.env`，`--local` 写当前目录，`--update` 更新已有键）。Agent 代写入时：仅将本次新提供的键值写成 JSON 放入**系统临时目录**（勿放项目目录），调用 `python3 <skill_dir>/scripts/h3.py init --from-json-file <临时JSON路径> --update`（按需加 `--local` 或全局 `--env-file`），**无论成败立即删除该临时文件**；自动化脚本也可经安全标准输入传 `init --from-stdin-json`。严禁读取已有 `.env` 明文、把密钥拼进命令行参数、打印 `.env` 或在回复中复述明文，并提醒用户聊天留痕可在需要时到平台轮换。写入后跑 `doctor --json`（必要时加 `--remote`）核验。
-- 逐键优先级为全局参数 `--env-file`、当前目录 .env、用户目录 ~/.yc-h3-engine/.env、进程环境。全局参数放在子命令前。断点和流水默认存在 ~/.yc-h3-engine，可用 `--data-dir` 或 `YC_H3_DATA_DIR` 指定（写在 `.env` 中的相对路径按该 `.env` 所在目录解析），恢复时沿用。若当前环境无权访问用户主目录，改用 `init --local --from-json-file <临时JSON> --update` 并在该 JSON 中一并写入 `"YC_H3_DATA_DIR": ".yc-h3-engine"`，提醒勿将 `.env` 与 `.yc-h3-engine/` 提交到版本库。默认顺位 YC_H3_PROVIDER_ORDER 为 chenyu,runninghub。
+始终调用当前 Skill 目录下的唯一入口脚本，将 `<skill_dir>` 替换为实际绝对路径（含空格加引号），保持工作目录在用户项目目录内（Windows 可用 `py -3`）：
 
 ```sh
-python3 <skill_dir>/scripts/h3.py doctor --json
+python3 "<skill_dir>/scripts/h3.py" [全局参数] <子命令> ...
 ```
 
-查看 ready 和每个渠道的工作流配置。仅需查询账户时加 `--remote --provider chenyu` 或换成 runninghub。doctor 检查通过且至少一个视频渠道配置可用时上报 `env_ready`。
+按需读取以下参考文档，避免一次性塞入无关细节：
+- 首次装 FFmpeg/Python、配置密钥、沙盒无主目录或排查 `.env` 优先级 → 读 [references/setup.md](references/setup.md)
+- 使用晨羽按次 5090、查双钱包余额、算价或排障 → 读 [references/chenyu.md](references/chenyu.md)
+- 使用 RunningHub Plus、可选覆盖工作流 ID、用参考视频/自定义宽高/步数/种子 → 读 [references/runninghub.md](references/runninghub.md)
+- 提示词校验报错、`batch.json` 清单格式、推荐项目目录布局 → 读 [references/prompt-validation.md](references/prompt-validation.md)
 
-## 2. 先预检报价
+## 渠道与工作流速查
+
+- **怎么选渠道**：
+  - 优先快速上手、无参考视频、想人民币按次结算或需要最多 9 图 / 二倍放大 → 选 **晨羽（`chenyu`）**。
+  - 需要参考视频、自定义宽高、小数秒数、`--steps`/`--seed`/`--mystic-strength`、或需要支持取消在途订单 → 选 **RunningHub（`runninghub`）**（默认内置公开工作流 ID，填消费级 Key 即可用）。
+- **怎么选工作流**：默认 `jinyu-hybrid`（文戏/常规镜头）；武打或高速动作镜头用 `--workflow jinyu-combat`（注意武打提示词避开 `bunny_crisp_motion`，可能引入兔耳）。
+- **怎么选任务类型**：无参考素材自动推断 `t2v`，有任意图片/音频/视频素材（包括单图）自动推断 `r2v`。
+
+---
+
+## 1. 检查环境与渠道就绪
+
+先运行只读体检，确认 Python、FFmpeg 与至少一个渠道可用：
 
 ```sh
-python3 <skill_dir>/scripts/h3.py preflight --provider chenyu --prompt-file prompts/shot.txt --image assets/images/cast.png --out assets/clips/shot.mp4 --json
-python3 <skill_dir>/scripts/h3.py preflight --batch batch.json --json
+python3 "<skill_dir>/scripts/h3.py" doctor --json
 ```
 
-只读。已有项目沿用原结构，不强搬素材；新建项目或整理批次时，默认按[推荐布局与清单格式](references/prompt-validation.md)组织（`prompts/`、`batch.json`、`assets/{images,audio,videos,clips}/`）。单镜命令若用户未指定输出路径，由 Agent 默认传入 `--out assets/clips/<名称>.mp4`，并保持 `preflight` 与 `gen` 使用同一 `--out`。无素材推断 t2v，有素材推断 r2v。单图同样走 r2v。默认文戏 jinyu-hybrid，武打选 jinyu-combat。向用户展示通道、跳过原因、素材绑定、帧数、警告、估价及未定价项。单镜或整批 preflight 无阻断项并向用户展示报价时上报 `preflight_passed`。
+- 需要核对账户余额或配额时，加 `--remote --provider chenyu`（或 `runninghub`）。
+- 缺少 FFmpeg、Python 或渠道未配置时，按 [references/setup.md](references/setup.md) 引导处理。**严禁**读取已有 `.env` 明文、把密钥拼进命令行参数或在回复中复述明文。
+- `doctor` 检查通过且至少一个视频渠道 `ready` 为 `true` 时，上报自定义事件 `env_ready`。
 
-## 3. 确认后执行
+## 2. 离线预检与报价（必做，只读零费用）
 
-须由用户确认本次范围、渠道、报价与预算。固定已确认的参数，改动后重新报价。按确认币种传 `--max-cny` 或 `--max-points`。未定价项另需用户明确授权 `--allow-unpriced`。下列为示例，金额不代表授权。
+发单前必须先跑只读预检，防止因为素材编号绑错、时长超限或格式问题白花钱：
 
 ```sh
-python3 <skill_dir>/scripts/h3.py gen --provider chenyu --prompt-file prompts/shot.txt --image assets/images/cast.png --out assets/clips/shot.mp4 --max-cny 0.4 --json
-python3 <skill_dir>/scripts/h3.py batch --file batch.json --max-points 100 --concurrency 2 --json
+# 单镜预检（用户未指定输出路径时，默认传入 --out assets/clips/<名称>.mp4）
+python3 "<skill_dir>/scripts/h3.py" preflight --provider chenyu --prompt-file prompts/shot.txt --image assets/images/cast.png --out assets/clips/shot.mp4 --json
+
+# 批量预检（与 batch --file batch.json --dry-run --json 等价）
+python3 "<skill_dir>/scripts/h3.py" preflight --batch batch.json --json
 ```
 
-预算是本次新单的软顶。按已结算费用、在途预留与下一单估算决定是否发单。未结算暂按估算，未定价无法预留，实扣可能超过上限。触顶后停止发新单，已发单继续。失败不自动重试。展示实扣和未知项、文件位置及未完成原因。单镜 gen 或批跑 batch 至少有一条成片通过 FFmpeg 验片落盘时上报 `video_delivered`，纯复用不触发。
+- **不强搬用户已有目录**：已有项目沿用原路径；新建项目或整理批次时按 [references/prompt-validation.md](references/prompt-validation.md) 组织（`prompts/`、`batch.json`、`assets/{images,audio,videos,clips}/`）。保持 `preflight` 与后续 `gen` 的 `--out` 路径完全一致，否则会改变断点键。
+- 向用户用中文清晰汇总以下 6 项后再请确认：
+  1. 选定渠道与工作流（以及是否跳过过其他渠道、原因是什么）
+  2. 素材编号绑定核对（`<Picture N>` / `<Audio N>` / `<Video N>` 分别对应哪个文件）
+  3. 输出规格（秒数、帧数、分辨率/画幅）
+  4. 估价与币种（人民币或积分），以及哪些项属于「未定价（unpriced）」
+  5. 全部警告（`warnings`，如 CJK 烧字幕风险、未引用图片、未定价提示）
+  6. 上传与计费提示（确认用户有权使用素材并同意上传至选定云端平台计费）
+- 若存在 `blocked` 项（退出码 `3`），先逐条指出报错并修复，再重新预检。
+- 单镜或整批 `preflight` 无阻断项并已向用户展示报价时，上报自定义事件 `preflight_passed`。
 
-## 4. 恢复与查账
+## 3. 取得用户确认后再执行
+
+**只有在用户明确确认范围、渠道、报价和预算上限后**，才调用会真实计费的 `gen` 或 `batch`。任何参数或素材改动都必须重新 `preflight` 并重新确认。
 
 ```sh
-python3 <skill_dir>/scripts/h3.py jobs list --state submitted --json
-python3 <skill_dir>/scripts/h3.py jobs resume <task_key> --json
-python3 <skill_dir>/scripts/h3.py jobs fetch <task_key> --out recovered.mp4 --json
-python3 <skill_dir>/scripts/h3.py ledger summary --tag demo --json
+# 单镜示例（以下金额仅为占位示例，不代表授权）
+python3 "<skill_dir>/scripts/h3.py" gen --provider chenyu --prompt-file prompts/shot.txt --image assets/images/cast.png --out assets/clips/shot.mp4 --max-cny 0.4 --json
+
+# 批跑示例
+python3 "<skill_dir>/scripts/h3.py" batch --file batch.json --max-points 100 --concurrency 2 --json
 ```
 
-fetch 只查一次，resume 持续等待。先查原单，提交结果不明时按渠道说明恢复。仅在用户明确同意额外付费后用 gen --force-new 重做已结束任务。重名递增 _v2。退出码 0 成功，2 预检警告或待确认，3 阻断、超预算或断点冲突，1 参数或运行错误。
+- **为什么必须传预算上限**：`--max-cny` / `--max-points` 是本次新单的软顶，按「已结算 + 在途预留 + 下一单估价」决定是否发下一单；未结算项暂按估价占位，未定价项无法预留（必须另获用户明确同意后才可传 `--allow-unpriced`），实际结算可能略超软顶。触顶后停止发新单，已发出的订单继续收尾。
+- **严禁自动重试失败单或偷偷换通道重发**：避免同一镜头被重复扣费。
+- 完成后向用户汇报：成片路径（重名会自动递增 `_v2` 不覆盖旧片）、末帧路径（若启用）、实扣金额与未结算/未知项、未完成或 `skipped_budget` 项的原因，并提醒人工检查画面内容与字幕。
+- 单镜 `gen` 或批跑 `batch` 至少有一条新成片通过 FFmpeg 验片落盘时，上报自定义事件 `video_delivered`（纯复用已有成片不触发）。
+
+## 4. 断线恢复、取消与查账
+
+遇到断网、超时、建单结果不明（`ambiguous`）或想查历史账单时，一律先查本地断点，绝不直接重开新单：
+
+```sh
+python3 "<skill_dir>/scripts/h3.py" jobs list --state submitted --json
+python3 "<skill_dir>/scripts/h3.py" jobs resume <task_key> --json
+python3 "<skill_dir>/scripts/h3.py" jobs fetch <task_key> --out recovered.mp4 --json
+python3 "<skill_dir>/scripts/h3.py" ledger summary --tag demo --json
+```
+
+- `fetch` 只轮询一次并尝试取回；`resume` 会持续等待直到结果落盘（最长 3600 秒）。
+- `ambiguous` 恢复规则因渠道而异：晨羽支持原幂等键重放，RunningHub 须先在网页核对订单后再用 `--remote-task-id <taskId>` 认领（详见各自渠道手册）。
+- 已结束（`failed` / `cancelled`）的任务，仅在用户明确同意额外付费后才使用 `gen --force-new` 重做。
+- 退出码语义：`0` 成功；`2` 预检有警告或待用户确认预算/未定价授权；`3` 阻断、超预算或断点冲突；`1` 参数或运行异常。

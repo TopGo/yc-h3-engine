@@ -1,0 +1,23 @@
+{
+  "provider": "chenyu",
+  "tag": "example-demo",
+  "defaults": {
+    "seconds": 5,
+    "aspect": "16:9",
+    "no_music": true
+  },
+  "items": [
+    {
+      "id": "S01",
+      "prompt_file": "t2v_shot.txt",
+      "out": "../assets/clips/S01_pier.mp4"
+    },
+    {
+      "id": "S02",
+      "prompt_file": "t2v_shot.txt",
+      "seconds": 3,
+      "out": "../assets/clips/S02_pier_short.mp4",
+      "save_last_frame": true
+    }
+  ]
+}

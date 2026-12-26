@@ -1,0 +1,3 @@
+integrated_multimodal_description: [Shot 1] Wide daylight shot of a quiet coastal wooden pier at sunrise, warm golden light reflecting off gentle waves, a solitary wooden sailboat swaying softly by the dock. [Shot 2] At 00:02.500, slow push-in toward the weathered ropes and brass cleats on the pier as morning mist drifts across the water.
+overall_soundscape: Gentle ocean waves lapping against wooden pilings, distant seabirds calling, soft rope creaking in the morning breeze.
+non_diegetic_music: N/A

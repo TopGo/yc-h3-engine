@@ -1,0 +1,6 @@
+subject_definitions: <Picture 1> defines the main character's face, hairstyle, and dark navy jacket.
+summary: A short two-shot scene of the character stepping onto a rain-slicked street at dusk and pausing under a warm shop awning.
+retention_analysis: Maintain the facial identity, hairstyle, and dark navy jacket from <Picture 1> across both shots under consistent wet evening lighting.
+detailed_description: [Shot 1] Medium shot of the character from <Picture 1> stepping out from a quiet bookstore onto a wet brick sidewalk at dusk, folding an umbrella while looking down the softly lit street. [Shot 2] At 00:02.500, closer over-the-shoulder angle as warm amber shop light catches rain droplets on the dark navy jacket shoulder and passing streetlamps reflect in puddles.
+overall_soundscape: Light evening rain pattering on pavement and awning, faint distant city traffic, soft footsteps on wet stone.
+non_diegetic_music: N/A

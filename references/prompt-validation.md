@@ -1,19 +1,43 @@
-# 预检报错与清单
+# 提示词校验、常见报错与批次清单
 
-写词请安装 [MiniMax 官方 h3-prompt-writing](https://github.com/MiniMax-AI/MiniMax-H3/tree/main/.agents/skills/h3-prompt-writing)。此处只说明执行器校验口径。
+写提示词请搭配 [MiniMax 官方 `h3-prompt-writing`](https://github.com/MiniMax-AI/MiniMax-H3/tree/main/.agents/skills/h3-prompt-writing)。本文件说明本执行引擎的离线校验口径、常见报错排查和 `batch.json` 规范。
 
-- UTF-8 纯文本，去掉代码围栏。段名独占行首，使用英文冒号，正文不可为空。ref2va 依次核对 subject_definitions、summary、retention_analysis、detailed_description、overall_soundscape、non_diegetic_music。首段前不得有文字，retention_analysis 不得出现说话人编号 (Sx)。t2va 依次核对 integrated_multimodal_description、overall_soundscape、non_diegetic_music。
-- 正文中 [Shot 1] 不带时间戳。后续按序编号，如 `[Shot 2] At 00:01.500,`，切点须严格递增且小于请求秒数。输出帧数按 24fps 对齐至 17k+5，5 秒为 124 帧。
-- `<Picture N>`、`<Video N>`、`<Audio N>` 从 1 编号，对照 prompt_bindings 核实文件与伴音。单图用 r2v。检查实际媒体流和时长，不要仅修改扩展名。
-- `--no-music` 在缺少配乐段时补 N/A，已有其他配乐描述会阻断。非 N/A、正文疑似负向词、CJK 烧字幕风险、传图未引用均需复核。武打避开 bunny_crisp_motion。
+## 1. 提示词结构校验口径
 
-## 推荐项目布局
+- 必须为 **UTF-8 纯文本**，去掉 Markdown 代码围栏（```` ``` ````）。
+- 每个段名独占行首、使用**英文冒号**（`:`），正文不可为空，首段前不得有额外说明文字。
+- **有素材（`r2v` / `ref2va`）** 依次核对 6 段：
+  1. `subject_definitions:`
+  2. `summary:`
+  3. `retention_analysis:`（不得出现说话人编号如 `(S1)`）
+  4. `detailed_description:`
+  5. `overall_soundscape:`
+  6. `non_diegetic_music:`
+- **无素材（`t2v` / `t2va`）** 依次核对 3 段：
+  1. `integrated_multimodal_description:`
+  2. `overall_soundscape:`
+  3. `non_diegetic_music:`
+- **镜头时间切点**：正文中 `[Shot 1]` 不带时间戳；后续镜头按序编号并附带严格递增且小于请求秒数的时间戳，例如 `[Shot 2] At 00:01.500,`。
+- **输出帧数**：按 24 fps 向上对齐至 `17k + 5`（例如 5 秒为 124 帧）。
+- **素材编号**：`<Picture N>`、`<Video N>`、`<Audio N>` 均从 `1` 开始编号，对照 `preflight` 返回的 `prompt_bindings` 核实文件与视频伴音槽位。单图同样走 `r2v`。
 
-引擎只按显式路径读取素材，不绑定目录名。已有项目直接沿用原结构，无需搬动文件；从零新建项目或整理多镜批次时，推荐按以下布局组织（与常见短片工程的 `assets/` 分层一致）：
+## 2. 常见阻断与警告速查
+
+| 现象 | 类型 | 处理方式 |
+|---|---|---|
+| 缺少必须段名 / 段序错乱 / `ref2va` 首段前有多余文字 | 阻断（退出码 3） | 补齐对应 `ref2va` 或 `t2va` 段名，删除代码围栏和前置文字（`t2va` 首段前多余文字为退出码 2 警告） |
+| `[Shot 2]` 缺时间戳或时间 `>= seconds` | 阻断（退出码 3） | 修正时间切点，确保严格递增且小于目标秒数 |
+| `--no-music` 与已有配乐描述冲突 | 阻断（退出码 3） | 删掉配乐描述改为 `N/A`，或去掉 `--no-music`（缺配乐段时 `--no-music` 会自动补 `N/A`） |
+| 扩展名与实际流不符 / 文件损坏 / 音频超 15 秒 | 阻断（退出码 3） | 检查实际媒体编码和时长，勿仅改文件后缀 |
+| `non_diegetic_music` 非 `N/A` / 疑似负向词 / CJK 烧字幕风险 / 传图未在正文引用 / `bunny_crisp_motion` | 警告（退出码 2） | 逐项向用户说明风险，确认是否修改提示词或接受风险继续 |
+
+## 3. 推荐项目目录布局
+
+引擎只按显式路径读取素材，不强制目录结构。已有项目直接沿用原目录，无需搬动文件；从零新建项目或整理多镜批次时，推荐使用以下布局：
 
 ```text
 <project>/
-├── batch.json          # 批次清单（相对路径以此目录为基准）
+├── batch.json          # 批次清单（清单内相对路径以此文件所在目录为基准）
 ├── prompts/            # V01.txt, V02.txt ...
 └── assets/
     ├── images/         # 角色/场景/关键帧参考图
@@ -22,22 +46,42 @@
     └── clips/          # 输出成片 mp4 与 *_last.png
 ```
 
-单镜执行若用户未指定输出路径，由 Agent 默认传入 `--out assets/clips/<名称>.mp4`，并确保 `preflight` 与 `gen` 使用同一 `--out`。`out` 的绝对路径同时参与断点定位与请求摘要，批次开始后请固定项目目录位置，勿中途移动整个文件夹；若已移动，先用 `jobs list` 找到原 `task_key`，再用 `jobs resume <task_key> --out <新路径>` 或 `jobs fetch <task_key> --out <新路径>` 取回已有订单，勿直接重跑批次。
+- 单镜执行若用户未指定输出路径，默认传入 `--out assets/clips/<名称>.mp4`，并确保 `preflight` 与 `gen` 使用完全相同的 `--out`。
+- `out` 的绝对路径参与断点键与请求摘要计算，批次开始后请固定项目目录位置；若中途移动了整个文件夹，先用 `jobs list` 找到原 `task_key`，再用 `jobs resume <task_key> --out <新路径>` 或 `jobs fetch <task_key> --out <新路径>` 取回已有订单，勿直接重跑批次。
 
-## batch.json 示例
+## 4. `batch.json` 清单格式与示例
 
 ```json
 {
   "provider": "runninghub",
   "tag": "demo",
-  "defaults": {"seconds": 5, "aspect": "16:9", "mystic_strength": 0.35, "no_music": true},
+  "defaults": {
+    "seconds": 5,
+    "aspect": "16:9",
+    "mystic_strength": 0.35,
+    "no_music": true
+  },
   "items": [
-    {"id": "V01", "prompt_file": "prompts/V01.txt", "out": "assets/clips/V01.mp4"},
-    {"id": "V02", "images": ["assets/images/cast.png"], "audios": ["assets/audio/voice.wav"], "prompt_file": "prompts/V02.txt", "out": "assets/clips/V02.mp4", "save_last_frame": true}
+    {
+      "id": "V01",
+      "prompt_file": "prompts/V01.txt",
+      "out": "assets/clips/V01.mp4"
+    },
+    {
+      "id": "V02",
+      "images": ["assets/images/cast.png"],
+      "audios": ["assets/audio/voice.wav"],
+      "prompt_file": "prompts/V02.txt",
+      "out": "assets/clips/V02.mp4",
+      "save_last_frame": true
+    }
   ]
 }
 ```
 
-也可直接用 items 数组。所有相对路径从清单所在目录算起。每条提供 prompt 或 prompt_file，out 必填。单镜参数去掉前缀并将连字符改为下划线，如 `--mystic-strength` 对应 mystic_strength。参考文件用 images、audios、videos 数组。省略 id 默认 item_01 起。默认按输出路径定位断点，job_key 可指定独立标识，同一批请勿重复。命令行 provider 和 tag 优先于顶层值。
-
-`batch --file batch.json --dry-run --json` 与 `preflight --batch batch.json --json` 等价。缺文件、结构错误等 blocked 项会阻断整批。按币种核对估价，恢复和复用不预留新单费用。skipped_budget 表示预算停发。修复问题后核对断点，原请求直接续跑，已失败项需单独处理。
+规则要点：
+- 顶层可以是含 `items` 的对象，也可以直接是 `items` 数组；所有相对路径均从 `batch.json` 所在目录算起。
+- 每条记录提供 `prompt` 或 `prompt_file`（二选一），`out` 必填。
+- 单镜 CLI 参数去掉 `--` 并将连字符改下划线即可写入清单（如 `--mystic-strength` → `mystic_strength`）；参考文件用 `images`、`audios`、`videos` 数组。
+- `id` 省略时默认 `item_01` 起；断点默认按输出路径定位，也可用 `job_key` 指定唯一标识（批内不可重复）。命令行 `--provider` 与 `--tag` 优先于清单顶层值。
+- `batch --file batch.json --dry-run --json` 与 `preflight --batch batch.json --json` 完全等价。任一镜头 `blocked` 会阻断整批；已交付项自动跳过复用且不占新单预算；`skipped_budget` 表示触发预算软顶停发。
