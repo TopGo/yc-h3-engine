@@ -1,7 +1,9 @@
 """Serialize order creation per logical target. Never hold a task lock while polling."""
 import json
 import re
+import sys
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import contextmanager, ExitStack
@@ -14,6 +16,20 @@ from .fsutil import (atomic_write_json, ensure_real_path, file_lock, publish_no_
 
 PROVIDERS = {"chenyu": chenyu, "runninghub": runninghub}
 ACTIVE = ("submitting", "ambiguous", "submitted")
+_PROGRESS_LOCK = threading.Lock()
+_HEARTBEAT_SECONDS = 30.0
+
+
+def _emit_progress(cfg, task_key: str, message: str) -> None:
+    if sys.stderr is None:
+        return
+    safe = cfg.redact(f"[yc-h3] {task_key[:8]} {message}")
+    try:
+        with _PROGRESS_LOCK:
+            sys.stderr.write(safe + "\n")
+            sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
 
 
 class Conflict(RuntimeError):
@@ -176,7 +192,9 @@ def submit(cfg, record, key, body, replay=False):
             save(cfg, record, "failed")
             raise
         raise Conflict(f"建单结果不明 ambiguous，请恢复 {record['task_key']}") from None
-    return save(cfg, record, "submitted", remote_task_id=remote)
+    record = save(cfg, record, "submitted", remote_task_id=remote, remote_status="submitted")
+    _emit_progress(cfg, record["task_key"], f"submitted ({record['provider']} {remote})")
+    return record
 
 
 def restore(cfg, record, key, action, remote):
@@ -189,7 +207,9 @@ def restore(cfg, record, key, action, remote):
         if (record["state"] not in ("ambiguous", "submitting")
                 or not provider.REMOTE_ID.fullmatch(remote) or key in remote):
             raise Conflict("只能为未确认订单认领有效的远端 ID")
-        return save(cfg, record, "submitted", remote_task_id=remote)
+        record = save(cfg, record, "submitted", remote_task_id=remote, remote_status="submitted")
+        _emit_progress(cfg, record["task_key"], f"claimed ({record['provider']} {remote})")
+        return record
     if record["state"] == "ambiguous" and provider is chenyu and action != "fetch":
         body = record["submit_payload"]
         if not body or body.get("idempotency_key") != record["submission_id"]:
@@ -233,15 +253,21 @@ def finish_frame(cfg, r):
 def wait_result(cfg, record, key, wanted, single):
     provider = PROVIDERS[record["provider"]]
     name = record["task_key"]
-    deadline = time.monotonic() + 3600
+    started = time.monotonic()
+    deadline = started + 3600
+    last_emit = started
+    last_status = record.get("remote_status")
     completed = None
     while True:
+        status_sink: list[str] = []
+        probe = dict(record, _status_sink=status_sink)
         try:
-            result = provider.poll(key, record)
+            result = provider.poll(key, probe)
         except http.Transient:
             if single:
                 raise
             result = None
+        remote_status = status_sink[-1] if status_sink else None
         with task_lock(cfg, name):
             current = read(cfg, name)
             if current["submission_id"] != record["submission_id"] or current["state"] in ("failed", "cancelled"):
@@ -251,8 +277,10 @@ def wait_result(cfg, record, key, wanted, single):
             if result:
                 state, url, cny, points = result
                 if state != "succeeded":
-                    save(cfg, current, state, actual_cny=cny, actual_points=points)
+                    save(cfg, current, state, remote_status=remote_status or state,
+                         actual_cny=cny, actual_points=points)
                     ledger.append(cfg, current)
+                    _emit_progress(cfg, name, f"{state} ({int(time.monotonic() - started)}s)")
                     raise RuntimeError(f"远端订单 {state}")
                 if not single and provider is chenyu and cny is None and not completed:
                     completed = result
@@ -261,10 +289,19 @@ def wait_result(cfg, record, key, wanted, single):
                     # Settlement-only responses may omit the first success response's URL.
                     completed = (state, url or (completed and completed[1]), cny, points)
                     break
+            elif remote_status and remote_status != current.get("remote_status"):
+                save(cfg, current, "submitted", remote_status=remote_status)
             if single or time.monotonic() >= deadline:
                 if completed:
                     break
                 raise Conflict(f"任务尚未完成，请 jobs resume {name}")
+        now = time.monotonic()
+        shown_status = remote_status or last_status or "submitted"
+        if (remote_status and remote_status != last_status) or (now - last_emit >= _HEARTBEAT_SECONDS):
+            _emit_progress(cfg, name, f"{shown_status} ({int(now - started)}s)")
+            last_emit = now
+        if remote_status:
+            last_status = remote_status
         time.sleep(min(5, max(0, deadline - time.monotonic())))
     with task_lock(cfg, name):
         current = read(cfg, name)
@@ -275,10 +312,14 @@ def wait_result(cfg, record, key, wanted, single):
         _, url, cny, points = completed
         # A later fetch can omit settlement already observed before a failed download.
         save(cfg, current, "submitted",
+             remote_status="succeeded",
              actual_cny=cny if cny is not None else current.get("actual_cny"),
              actual_points=points if points is not None else current.get("actual_points"))
         ledger.append(cfg, current)
-        return deliver(cfg, current, url, wanted, key)
+        _emit_progress(cfg, name, "downloading & verifying")
+        delivered_record = deliver(cfg, current, url, wanted, key)
+        _emit_progress(cfg, name, f"delivered ({int(time.monotonic() - started)}s)")
+        return delivered_record
 
 
 def execute(cfg, name, *, plan=None, tag=None, force=False, action="resume", out=None, remote=None):
@@ -331,4 +372,4 @@ def cancel(cfg, name, reason):
         if credential_fingerprint(key) != record["fingerprint"]:
             raise Conflict("请恢复建单时的密钥")
         runninghub.cancel(key, record["remote_task_id"])
-        return public(save(cfg, record, "cancelled", reason=cfg.redact(reason)))
+        return public(save(cfg, record, "cancelled", remote_status="cancelled", reason=cfg.redact(reason)))

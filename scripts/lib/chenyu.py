@@ -174,10 +174,15 @@ def poll(key, record):
     if not isinstance(data, dict):
         raise ValueError("晨羽轮询 data 须为对象")
     state = data.get("run_status")
+    sink = record.get("_status_sink") if isinstance(record, dict) else None
     if state in ("queued", "pending", "running", "processing", "pending_review", "submitting", "initializing"):
+        if isinstance(sink, list):
+            sink.append(state)
         return None
     if state not in ("succeeded", "failed", "cancelled", "canceled", "expired_or_missing", "not_found"):
         raise ValueError("晨羽返回未知任务状态")
+    if isinstance(sink, list):
+        sink.append(state)
     amount = http.number(data.get("final_amount")) if data.get("settlement_status") == "settled" else None
     if state != "succeeded":
         return ("cancelled" if state in ("cancelled", "canceled") else "failed"), None, amount, None

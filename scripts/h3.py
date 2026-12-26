@@ -79,6 +79,7 @@ def parser():
 def doctor(cfg, args):
     order = config.provider_order(cfg)
     report = dict(python=sys.version.split()[0], ffmpeg=video.ffmpeg_bin(), ffprobe=video.ffprobe_bin(),
+                  ffmpeg_encoders=video.ffmpeg_encoders(),
                   env_files=list(map(str, cfg.env_files)), data_dir=str(cfg.data_dir), provider_order=order,
                   workbench=dict(cfg.workbench), providers={})
     for name in [args.provider] if args.provider else config.PROVIDERS:
@@ -185,7 +186,7 @@ def main(argv=None):
 
 if __name__ == "__main__":
     # Keep JSON pipes UTF-8 on Windows regardless of the local console code page.
-    for stream in (sys.stdin, sys.stdout):
-        if not stream.isatty():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if stream is not None and not stream.isatty():
             stream.reconfigure(encoding="utf-8")
     sys.exit(main())

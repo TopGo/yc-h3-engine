@@ -31,6 +31,28 @@ def ffprobe_bin() -> str | None:
     return find_bin("ffprobe", *fallbacks)
 
 
+_ENCODER_LINE_RE = {
+    "libx264": re.compile(r"(?m)^\s*[A-Z.]{6}\s+libx264(?:\s|$)"),
+    "aac": re.compile(r"(?m)^\s*[A-Z.]{6}\s+aac(?:\s|$)"),
+}
+
+
+def ffmpeg_encoders() -> dict[str, bool]:
+    binary = ffmpeg_bin()
+    if not binary:
+        return {"libx264": False, "aac": False}
+    try:
+        result = subprocess.run(
+            [binary, "-hide_banner", "-encoders"],
+            capture_output=True, encoding="utf-8", errors="replace",
+            check=True, timeout=10, stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {"libx264": False, "aac": False}
+    text = result.stdout or ""
+    return {name: bool(pattern.search(text)) for name, pattern in _ENCODER_LINE_RE.items()}
+
+
 def default_ffmpeg(args: list[str], *, timeout: float = 180) -> None:
     """Run FFmpeg with UTF-8 diagnostics and fail on a nonzero exit."""
     try:

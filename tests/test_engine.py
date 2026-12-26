@@ -44,12 +44,14 @@ class Offline(unittest.TestCase):
         self.cfg = config.load_config(data_dir=self.data, cwd=self.root, environ=ENV)
 
     def cli(self, *argv, code=0):
-        stdout = io.StringIO()
-        with contextlib.redirect_stdout(stdout), patch.object(config, "load_config", return_value=self.cfg):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), \
+                patch.object(config, "load_config", return_value=self.cfg):
             actual = h3.main([*map(str, argv), "--json"])
         self.assertEqual(actual, code, stdout.getvalue())
         for key in ("RUNNINGHUB_API_KEY", "CHENYU_API_KEY"):
             self.assertNotIn(ENV[key], stdout.getvalue())
+            self.assertNotIn(ENV[key], stderr.getvalue())
         return json.loads(stdout.getvalue())
 
     def plan(self, **changes):
@@ -270,6 +272,7 @@ class Offline(unittest.TestCase):
         with patch.object(http, "api", return_value={"code": 0}):
             result = self.cli("jobs", "cancel", key, "--reason", "Bearer secret")
         self.assertEqual(result["state"], "cancelled")
+        self.assertEqual(result["remote_status"], "cancelled")
         self.assertNotIn("secret", result["reason"])
 
     def test_graph_and_billing(self):
@@ -528,8 +531,8 @@ class Offline(unittest.TestCase):
             {"code": 0, "data": {"run_status": "succeeded", "outputs": {spec["output_key"]: ["fake"]}}},
             {"code": 0, "data": {"run_status": "succeeded", "settlement_status": "settled", "final_amount": .32}},
         ]
-        with patch.object(http, "api", side_effect=replies), patch.object(tasks.time, "sleep"), patch.object(
-                tasks, "deliver", return_value={}) as deliver:
+        with contextlib.redirect_stderr(io.StringIO()), patch.object(http, "api", side_effect=replies), \
+                patch.object(tasks.time, "sleep"), patch.object(tasks, "deliver", return_value={}) as deliver:
             tasks.execute(self.cfg, plan["quote"]["task_key"], plan=plan)
             self.assertEqual(deliver.call_args.args[2], "fake")
         self.assertEqual(self.cli("ledger", "summary")["actual_cny"], .32)
@@ -687,3 +690,109 @@ class Offline(unittest.TestCase):
         b = self.cli("preflight", "--batch", ROOT / "examples" / "batch.example.json")
         self.assertEqual(b["summary"]["blocked_count"], 0)
         self.assertEqual(b["summary"]["ready_count"], 2)
+
+    def test_doctor_ffmpeg_encoders(self):
+        doc = self.cli("doctor")
+        self.assertIn("ffmpeg_encoders", doc)
+        self.assertNotIn("companion_skills", doc)
+        self.assertIsInstance(doc["ffmpeg_encoders"].get("libx264"), bool)
+        self.assertIsInstance(doc["ffmpeg_encoders"].get("aac"), bool)
+
+        # Positive match and false-positive rejection (libx264rgb / aac_at / aac-foo), plus missing/failing ffmpeg.
+        good_proc = subprocess.CompletedProcess(["ffmpeg"], 0,
+                                                stdout=" V....D libx264  H.264\n A..... aac  AAC\n",
+                                                stderr="")
+        with patch.object(video, "ffmpeg_bin", return_value="/usr/bin/ffmpeg"), \
+                patch.object(video.subprocess, "run", return_value=good_proc):
+            self.assertEqual(video.ffmpeg_encoders(), {"libx264": True, "aac": True})
+        fake_proc = subprocess.CompletedProcess(["ffmpeg"], 0,
+                                                stdout=" V....D libx264rgb\n A..... aac_at\n A..... aac-foo\n",
+                                                stderr="")
+        with patch.object(video, "ffmpeg_bin", return_value="/usr/bin/ffmpeg"), \
+                patch.object(video.subprocess, "run", return_value=fake_proc):
+            self.assertEqual(video.ffmpeg_encoders(), {"libx264": False, "aac": False})
+        with patch.object(video, "ffmpeg_bin", return_value=None):
+            self.assertEqual(video.ffmpeg_encoders(), {"libx264": False, "aac": False})
+        for exc in (OSError("boom"), subprocess.TimeoutExpired(["ffmpeg"], 10)):
+            with patch.object(video, "ffmpeg_bin", return_value="/usr/bin/ffmpeg"), \
+                    patch.object(video.subprocess, "run", side_effect=exc):
+                self.assertEqual(video.ffmpeg_encoders(), {"libx264": False, "aac": False})
+
+    def test_poll_remote_status_and_stderr_progress(self):
+        # Direct poll() calls do not mutate caller dict or change return values.
+        raw_rec = {"remote_task_id": "wfrun_mock", "workflow": "jinyu-hybrid"}
+        with patch.object(http, "api", return_value={"code": 0, "data": {"run_status": "queued"}}):
+            self.assertIsNone(chenyu.poll("mock", raw_rec))
+        self.assertEqual(raw_rec, {"remote_task_id": "wfrun_mock", "workflow": "jinyu-hybrid"})
+
+        # Invalid Chenyu run_status must raise without recording invalid status into sink.
+        bad_sink = []
+        with patch.object(http, "api", return_value={"code": 0, "data": {"run_status": "unknown_status"}}):
+            with self.assertRaises(ValueError):
+                chenyu.poll("mock", dict(raw_rec, _status_sink=bad_sink))
+        self.assertEqual(bad_sink, [])
+
+        # _emit_progress tolerates sys.stderr=None and ValueError (e.g., closed stream / encoding failure).
+        with patch.object(tasks.sys, "stderr", None):
+            tasks._emit_progress(self.cfg, "abcdef1234567890", "running")
+        closed_err = io.StringIO()
+        closed_err.close()
+        with patch.object(tasks.sys, "stderr", closed_err):
+            tasks._emit_progress(self.cfg, "abcdef1234567890", "running")
+
+        # Chenyu full flow updates remote_status in checkpoint and emits stderr progress + 30s heartbeat.
+        plan = self.plan()
+        spec = plan["spec"]
+        replies = [
+            {"code": 0, "data": {"run_order_id": "wfrun_mock"}},
+            {"code": 0, "data": {"run_status": "queued"}},
+            {"code": 0, "data": {"run_status": "running"}},
+            {"code": 0, "data": {"run_status": "running"}},
+            {"code": 0, "data": {"run_status": "succeeded", "settlement_status": "settled",
+                                 "final_amount": .3, "outputs": {spec["output_key"]: ["fake"]}}},
+        ]
+        # Advance a virtual monotonic clock only on poll sleep so lock timeouts never skew ticks.
+        virtual_now = [0.0]
+        sleeps = iter([2.0, 35.0, 40.0])
+
+        def fake_sleep(_seconds):
+            virtual_now[0] = next(sleeps, virtual_now[0] + 5.0)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), \
+                patch.object(config, "load_config", return_value=self.cfg), \
+                patch.object(http, "api", side_effect=replies), \
+                patch.object(tasks.time, "monotonic", side_effect=lambda: virtual_now[0]), \
+                patch.object(tasks.time, "sleep", side_effect=fake_sleep), \
+                patch.object(tasks, "deliver", side_effect=lambda cfg, r, url, wanted, key: tasks.public(
+                    tasks.save(cfg, r, "delivered", artifact_path=str(wanted)))):
+            code = h3.main(["gen", "--provider", "chenyu", "--prompt", TEXT,
+                            "--out", str(self.out), "--max-cny", "0.5", "--json"])
+        self.assertEqual(code, 0, stdout.getvalue())
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["remote_status"], "succeeded")
+        err_text = stderr.getvalue()
+        self.assertIn("submitted (chenyu wfrun_mock)", err_text)
+        self.assertIn("queued (0s)", err_text)
+        self.assertIn("running (2s)", err_text)
+        self.assertIn("running (35s)", err_text)
+        self.assertIn("delivered (40s)", err_text)
+        self.assertNotIn(ENV["CHENYU_API_KEY"], err_text)
+
+        # RunningHub single fetches record queued(813) -> running(804) -> processing(empty) -> failed(805).
+        rh_out = self.root / "rh.mp4"
+        rh_plan = batch.prepare(self.cfg, {"out": str(rh_out), "prompt": TEXT}, "runninghub")
+        rh_key = rh_plan["quote"]["task_key"]
+        with tasks.task_lock(self.cfg, rh_key):
+            rh_rec = tasks.reserve(self.cfg, rh_plan, "demo")
+            tasks.save(self.cfg, rh_rec, "submitted", remote_task_id="rh-task-1")
+        for reply, expected_status, expected_code in (
+            ({"code": 813, "data": None}, "queued", 3),
+            ({"code": 804, "data": None}, "running", 3),
+            ({"code": 0, "data": []}, "processing", 3),
+            ({"code": 805, "data": None}, "failed", 1),
+        ):
+            with patch.object(http, "api", return_value=reply):
+                self.cli("jobs", "fetch", rh_key, code=expected_code)
+            listed = self.cli("jobs", "list", "--provider", "runninghub")["items"]
+            self.assertEqual(listed[0]["remote_status"], expected_status)

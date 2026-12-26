@@ -234,21 +234,30 @@ def cancel(key, task_id):
 def poll(key, record):
     reply = http.api("runninghub", key, "/task/openapi/outputs", {"taskId": record["remote_task_id"]})
     code, data = reply["code"], reply.get("data")
+    sink = record.get("_status_sink") if isinstance(record, dict) else None
     if code in (804, 813) or code in http.TRANSIENT_HTTP_CODES:
+        if isinstance(sink, list) and code in (804, 813):
+            sink.append("running" if code == 804 else "queued")
         return None
     if code == 805:
         if data is not None and not isinstance(data, dict):
             raise ValueError("RunningHub 失败响应 data 须为对象")
+        if isinstance(sink, list):
+            sink.append("failed")
         item = data or {}
     else:
         http.success(reply)
         if data in (None, [], {}):
+            if isinstance(sink, list):
+                sink.append("processing")
             return None
         if not isinstance(data, list) or not all(isinstance(i, dict) for i in data):
             raise ValueError("RunningHub 输出 data 须为对象列表")
         item = next((i for i in data if str(i.get("fileType")).lower() == "mp4"), None)
         if not item:
             raise ValueError("RunningHub 输出缺少 MP4")
+        if isinstance(sink, list):
+            sink.append("succeeded")
     points = next((n for k in ("chargedPoint", "consumePoint", "consumePoints")
                    if (n := http.number(item.get(k))) is not None), None)
     rate = record.get("cny_per_point")
