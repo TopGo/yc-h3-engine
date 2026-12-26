@@ -274,10 +274,18 @@ class Offline(unittest.TestCase):
         self.assertNotIn("secret", result["reason"])
 
     def test_graph_and_billing(self):
+        self.assertEqual(runninghub.workflow_id({}, "jinyu-hybrid"), "2109907990638850050")
+        self.assertEqual(
+            runninghub.workflow_id({"RUNNINGHUB_WORKFLOW_ID_HYBRID": "   ", "RUNNINGHUB_WORKFLOW_ID": "6789"},
+                                   "jinyu-hybrid"),
+            "6789",
+        )
+        with self.assertRaises(ValueError):
+            runninghub.workflow_id({"RUNNINGHUB_WORKFLOW_ID": "not-digits"}, "jinyu-hybrid")
         cfg = dict(ENV, RUNNINGHUB_WORKFLOW_ID_COMBAT="99")
         self.assertEqual(runninghub.workflow_id(cfg, "jinyu-combat"), "99")
         for spec in runninghub.load_registry()["workflows"].values():
-            self.assertIsNone(spec["workflow_id"])
+            self.assertEqual(spec["workflow_id"], "2109907990638850050")
             graph = runninghub.build_workflow_graph(spec, prompt=TEXT, image_names=[], audio_names=[],
                                                      seconds=5, aspect="16:9", seed=123, mystic_strength=.9)
             self.assertEqual(graph["400"]["inputs"]["strength_model"], .9)
@@ -535,3 +543,149 @@ class Offline(unittest.TestCase):
         self.assertEqual(plan["quote"]["estimated_cny"], .426)
         self.cli("gen", "--provider", "runninghub", "--prompt", TEXT, "--out", self.out,
                  "--max-cny", .4, "--max-points", 100, code=3)
+
+    def test_workbench_fallback_and_precedence(self):
+        wb_root = self.root / "kit"
+        wb_data = self.root / "wb-data"
+        project_dir = wb_root / "projects" / "demo"
+        (wb_data / "keys").mkdir(parents=True)
+        project_dir.mkdir(parents=True)
+        secret = "wb-secret-runninghub-token-999"
+        (wb_data / "keys" / "runninghub").write_text(secret + "\n", encoding="utf-8")
+        (wb_data / "keys" / "evolink").write_text("do-not-read-evolink", encoding="utf-8")
+        (wb_data / "settings.json").write_text(json.dumps({
+            "runninghub_key_file": "{data}/keys/runninghub",
+            "evolink_key_file": "{data}/keys/evolink",
+        }), encoding="utf-8")
+        (wb_root / "workbench-env.json").write_text(json.dumps({
+            "url": "http://127.0.0.1:8780",
+            "data_dir": str(wb_data),
+        }), encoding="utf-8")
+
+        cfg = config.load_config(cwd=project_dir, data_dir=self.data, environ={})
+        self.assertTrue(cfg.workbench["detected"])
+        self.assertEqual(cfg.get("RUNNINGHUB_API_KEY"), secret)
+        self.assertEqual(cfg.key_source("RUNNINGHUB_API_KEY"), "workbench")
+        self.assertIsNone(cfg.get("EVOLINK_API_KEY"))
+        self.assertNotIn(secret, str(cfg.redact({"token": secret})))
+
+        self.cfg = cfg
+        report = self.cli("doctor")
+        self.assertTrue(report["workbench"]["detected"])
+        self.assertEqual(report["providers"]["runninghub"]["config_source"], "workbench")
+        self.assertTrue(report["providers"]["runninghub"]["ready"])
+        self.assertEqual(report["providers"]["runninghub"]["workflows"]["jinyu-hybrid"]["workflow_id_source"],
+                         "public_default")
+        self.assertNotIn(secret, json.dumps(report))
+        zero_cfg_quote = self.cli("preflight", "--provider", "runninghub", "--prompt", TEXT, "--out", self.out)
+        self.assertEqual(zero_cfg_quote["status"], "ready")
+        self.assertEqual(zero_cfg_quote["selected_provider"], "runninghub")
+
+        # Invalid workflow ID override must fail doctor cleanly instead of falling back silently.
+        self.cfg = config.load_config(cwd=project_dir, data_dir=self.data,
+                                      environ={"RUNNINGHUB_WORKFLOW_ID": "bad-id"})
+        bad_wid = self.cli("doctor", "--provider", "runninghub")
+        self.assertFalse(bad_wid["providers"]["runninghub"]["ready"])
+
+        # Explicit environment variable wins over workbench fallback.
+        cfg_env = config.load_config(cwd=project_dir, data_dir=self.data,
+                                     environ={"RUNNINGHUB_API_KEY": "explicit-env-key"})
+        self.assertEqual(cfg_env.get("RUNNINGHUB_API_KEY"), "explicit-env-key")
+        self.assertEqual(cfg_env.key_source("RUNNINGHUB_API_KEY"), "environ")
+
+        # Outside workbench workspace, fallback stays off.
+        plain_dir = self.root / "plain"
+        plain_dir.mkdir()
+        cfg_plain = config.load_config(cwd=plain_dir, data_dir=self.data, environ={})
+        self.assertFalse(cfg_plain.workbench["detected"])
+        self.assertIsNone(cfg_plain.get("RUNNINGHUB_API_KEY"))
+
+        # Invalid RUNNINGHUB_CNY_PER_POINT (including 0) reports provider error cleanly in doctor.
+        for bad_rate in ("nan", "0", "-0.1"):
+            self.cfg = config.load_config(cwd=plain_dir, data_dir=self.data,
+                                          environ=dict(ENV, RUNNINGHUB_CNY_PER_POINT=bad_rate))
+            bad_doc = self.cli("doctor", "--provider", "runninghub")
+            self.assertFalse(bad_doc["providers"]["runninghub"]["ready"])
+            self.assertIn("RUNNINGHUB_CNY_PER_POINT", bad_doc["providers"]["runninghub"]["error"])
+
+        # Relative CRW_DATA_DIR resolves against working_dir even when an ancestor workbench-env.json exists.
+        rel_wb = project_dir / "rel-wb"
+        (rel_wb / "keys").mkdir(parents=True)
+        (rel_wb / "keys" / "runninghub").write_text("rel-wb-secret-key\n", encoding="utf-8")
+        (rel_wb / "settings.json").write_text(json.dumps({"runninghub_key_file": "{data}/keys/runninghub"}),
+                                              encoding="utf-8")
+        cfg_rel = config.load_config(cwd=project_dir, data_dir=self.data, environ={"CRW_DATA_DIR": "rel-wb"})
+        self.assertEqual(cfg_rel.get("RUNNINGHUB_API_KEY"), "rel-wb-secret-key")
+        cfg_rel_plain = config.load_config(cwd=plain_dir, data_dir=self.data,
+                                           environ={"CRW_DATA_DIR": str(rel_wb.relative_to(self.root))})
+        self.assertIsNone(cfg_rel_plain.get("RUNNINGHUB_API_KEY"))
+
+        # Unresolvable ~ in workbench-env.json must not crash load_config in no-home sandboxes.
+        tilde_dir = self.root / "tilde-kit"
+        tilde_dir.mkdir()
+        (tilde_dir / "workbench-env.json").write_text(json.dumps({"data_dir": "~/.local/share/wb"}), encoding="utf-8")
+        with patch.object(Path, "expanduser", side_effect=RuntimeError("no home")):
+            wb_vals, wb_info = config._load_workbench_fallback(tilde_dir, {})
+        self.assertEqual(wb_vals, {})
+        self.assertTrue(wb_info["detected"])
+        self.assertIsNone(wb_info["data_dir"])
+
+        # Symlinked settings.json or key file must be ignored by workbench fallback.
+        if os.name != "nt":
+            sym_wb = self.root / "sym-wb"
+            sym_wb.mkdir()
+            (sym_wb / "real.key").write_text("sym-secret-key\n", encoding="utf-8")
+            (sym_wb / "link.key").symlink_to(sym_wb / "real.key")
+            (sym_wb / "settings.json").write_text(json.dumps({"runninghub_key_file": str(sym_wb / "link.key")}),
+                                                  encoding="utf-8")
+            cfg_sym = config.load_config(cwd=plain_dir, data_dir=self.data, environ={"CRW_DATA_DIR": str(sym_wb)})
+            self.assertIsNone(cfg_sym.get("RUNNINGHUB_API_KEY"))
+
+    def test_package_overlay_and_compliance_audit(self):
+        base_report = pack_skillhub.build(check_only=True)
+        self.assertTrue(base_report["checks"]["passed"])
+        self.assertFalse(base_report["overlay_used"])
+        self.assertIn("references/setup.md", base_report["files"])
+        self.assertNotIn("references/extra.md", base_report["files"])
+        self.assertFalse(any(s.startswith(("examples/", "tools/", "tests/", "README")) for s in base_report["files"]))
+
+        overlay = self.root / "overlay"
+        (overlay / "references").mkdir(parents=True)
+        (overlay / "references" / "extra.md").write_text("# Extra Guide\n", encoding="utf-8")
+        (overlay / "SKILL.append.md").write_text("## Extra\n见 [references/extra.md](references/extra.md)\n",
+                                                 encoding="utf-8")
+        zip_path = self.root / "overlay.zip"
+        ov_report = pack_skillhub.build(zip_path, overlay=overlay)
+        self.assertTrue(ov_report["overlay_used"])
+        self.assertIn("references/extra.md", ov_report["files"])
+        self.assertTrue(ov_report["checks"]["passed"])
+
+        entries, _ = pack_skillhub._collect_entries(ROOT, None)
+        bad_e0 = dict(entries)
+        bad_e0["SKILL.md"] = bad_e0["SKILL.md"].replace(b"run-report.md", b"removed")
+        with self.assertRaisesRegex(ValueError, "E0"):
+            pack_skillhub.validate_entries(bad_e0)
+
+        bad_k3 = dict(entries)
+        bad_k3["SKILL.md"] = bad_k3["SKILL.md"] + b"\n[bad](references/does-not-exist.md)\n"
+        with self.assertRaisesRegex(ValueError, "K3"):
+            pack_skillhub.validate_entries(bad_k3)
+
+        bad_k3_ref = dict(entries)
+        bad_k3_ref["references/setup.md"] = bad_k3_ref["references/setup.md"] + b"\n[broken](missing.md#top)\n"
+        with self.assertRaisesRegex(ValueError, "K3"):
+            pack_skillhub.validate_entries(bad_k3_ref)
+
+        bad_p4 = dict(entries)
+        bad_p4["references/setup.md"] = bad_p4["references/setup.md"] + b"\nDS-0000000000000000deadbeef\n"
+        with self.assertRaisesRegex(ValueError, "P4"):
+            pack_skillhub.validate_entries(bad_p4)
+
+    def test_examples_preflight_valid(self):
+        q = self.cli("preflight", "--provider", "chenyu", "--prompt-file", ROOT / "examples" / "t2v_shot.txt",
+                     "--out", self.out)
+        self.assertEqual(q["status"], "ready")
+        self.assertEqual(q["warnings"], [])
+        b = self.cli("preflight", "--batch", ROOT / "examples" / "batch.example.json")
+        self.assertEqual(b["summary"]["blocked_count"], 0)
+        self.assertEqual(b["summary"]["ready_count"], 2)

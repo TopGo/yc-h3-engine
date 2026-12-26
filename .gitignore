@@ -18,7 +18,8 @@ dist/
 build/
 *.egg-info/
 
-# Local runtime state & media outputs
+# Local runtime state, overlays & media outputs
+.skillhub-overlay/
 .yc-h3-engine/
 .state/
 .tasks/

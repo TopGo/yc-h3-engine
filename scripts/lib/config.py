@@ -141,15 +141,101 @@ class EngineConfig:
     env_files: tuple[Path, ...]  # Lowest to highest priority.
     _values: Mapping[str, str] = field(repr=False)
     secrets: frozenset[str] = field(repr=False)
+    key_sources: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    workbench: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({"detected": False}))
 
     def get(self, key: str, default: str | None = None) -> str | None:
         return self._values.get(key, default)
+
+    def key_source(self, key: str) -> str | None:
+        return self.key_sources.get(key)
 
     def redaction_secrets(self, *runtime_tokens: str) -> frozenset[str]:
         return self.secrets.union(token for token in runtime_tokens if token)
 
     def redact(self, value, *runtime_tokens: str):
         return redact_data(value, *self.redaction_secrets(*runtime_tokens))
+
+
+def _find_workbench_env(working_dir: Path) -> Path | None:
+    """Locate an explicit workbench-env.json in the current workspace or its ancestors."""
+    for directory in (working_dir, *working_dir.parents):
+        candidate = directory / "workbench-env.json"
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+    return None
+
+
+def _safe_expanduser(raw: str) -> Path | None:
+    try:
+        return Path(raw).expanduser()
+    except (RuntimeError, OSError):
+        return None
+
+
+def _load_workbench_fallback(working_dir: Path, environ: Mapping[str, str]) -> tuple[dict[str, str], dict[str, object]]:
+    """Read-only fallback for RUNNINGHUB_API_KEY when running inside an explicit workbench workspace."""
+    env_file = _find_workbench_env(working_dir)
+    explicit_dir = (environ.get("CRW_DATA_DIR") or "").strip()
+    if env_file is None and not explicit_dir:
+        return {}, {"detected": False}
+    wb_cfg: dict = {}
+    if env_file is not None:
+        try:
+            loaded = json.loads(env_file.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                wb_cfg = loaded
+        except (OSError, ValueError):
+            wb_cfg = {}
+    wb_data_dir = wb_cfg.get("data_dir").strip() if isinstance(wb_cfg.get("data_dir"), str) else ""
+    raw_data_dir = explicit_dir or wb_data_dir
+    data_dir_base = working_dir if explicit_dir else (env_file.parent if env_file is not None else working_dir)
+    data_dir_path: Path | None = None
+    if raw_data_dir:
+        candidate = _safe_expanduser(raw_data_dir)
+        if candidate is not None:
+            if not candidate.is_absolute():
+                candidate = data_dir_base / candidate
+            try:
+                data_dir_path = candidate.resolve()
+            except OSError:
+                data_dir_path = None
+    info: dict[str, object] = {
+        "detected": True,
+        "env_file": str(env_file) if env_file is not None else None,
+        "url": wb_cfg.get("url") if isinstance(wb_cfg.get("url"), str) else None,
+        "data_dir": str(data_dir_path) if data_dir_path is not None else None,
+    }
+    if data_dir_path is None:
+        return {}, info
+    settings_path = data_dir_path / "settings.json"
+    if settings_path.is_symlink() or not settings_path.is_file():
+        return {}, info
+    try:
+        settings = json.loads(settings_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}, info
+    if not isinstance(settings, dict):
+        return {}, info
+    raw_key_file = settings.get("runninghub_key_file")
+    if not isinstance(raw_key_file, str) or not raw_key_file.strip():
+        return {}, info
+    key_path = _safe_expanduser(raw_key_file.strip().replace("{data}", str(data_dir_path)))
+    if key_path is None:
+        return {}, info
+    if not key_path.is_absolute():
+        key_path = data_dir_path / key_path
+    if key_path.is_symlink() or not key_path.is_file():
+        return {}, info
+    try:
+        if key_path.stat().st_size > 4096:
+            return {}, info
+        lines = [line.strip() for line in key_path.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+    except (OSError, UnicodeDecodeError):
+        return {}, info
+    if len(lines) != 1 or not re.fullmatch(r"[!-~]+", lines[0]):
+        return {}, info
+    return {"RUNNINGHUB_API_KEY": lines[0]}, info
 
 
 def load_config(
@@ -159,15 +245,21 @@ def load_config(
     """Merge independent config sources by key without creating anything."""
     working_dir = Path(cwd or Path.cwd()).expanduser().resolve()
     environment = dict(os.environ if environ is None else environ)
-    layers: list[tuple[Mapping[str, str], Path]] = [(environment, working_dir)]
+    wb_values, wb_info = _load_workbench_fallback(working_dir, environment)
+    layers: list[tuple[Mapping[str, str], Path, str]] = []
+    if wb_values:
+        layers.append((wb_values, working_dir, "workbench"))
+    layers.append((environment, working_dir, "environ"))
     env_files: list[Path] = []
     try:
         global_candidate: Path | None = global_env_path()
     except (RuntimeError, OSError):
         global_candidate = None
     explicit = working_dir / Path(env_file).expanduser() if env_file is not None else None
-    for candidate, required, allow_denied in (
-        (global_candidate, False, True), (working_dir / ".env", False, False), (explicit, True, False),
+    for candidate, required, allow_denied, source_name in (
+        (global_candidate, False, True, "global_env"),
+        (working_dir / ".env", False, False, "local_env"),
+        (explicit, True, False, "env_file"),
     ):
         if candidate is None:
             continue
@@ -185,16 +277,19 @@ def load_config(
         if absolute in env_files:
             previous = env_files.index(absolute)
             env_files.pop(previous)
-            layers.pop(previous + 1)
+            offset = 2 if wb_values else 1
+            layers.pop(previous + offset)
         env_files.append(absolute)
-        layers.append((layer, absolute.parent))
+        layers.append((layer, absolute.parent, source_name))
 
     values: dict[str, str] = {}
+    key_sources: dict[str, str] = {}
     data_dir_base = working_dir
-    for layer, base in layers:
+    for layer, base, source_name in layers:
         for key, value in layer.items():
             if value.strip():
                 values[key] = value
+                key_sources[key] = source_name
                 if key == "YC_H3_DATA_DIR":
                     data_dir_base = base
     if data_dir is not None:
@@ -206,8 +301,11 @@ def load_config(
             root = default_data_dir().resolve()
         except (RuntimeError, OSError):
             root = (working_dir / ".yc-h3-engine").resolve()
-    return EngineConfig(root, working_dir, tuple(env_files), MappingProxyType(values),
-                        _secret_values(layer for layer, _ in layers))
+    return EngineConfig(
+        root, working_dir, tuple(env_files), MappingProxyType(values),
+        _secret_values(layer for layer, _, _ in layers),
+        MappingProxyType(key_sources), MappingProxyType(wb_info),
+    )
 
 
 PROVIDERS = ("chenyu", "runninghub")

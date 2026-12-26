@@ -26,8 +26,9 @@ def load_registry() -> dict:
     if not isinstance(default, str) or default not in workflows:
         raise ValueError("RunningHub 注册表缺少有效的默认工作流")
     for spec in workflows.values():
-        if not isinstance(spec, dict) or spec["workflow_id"] is not None:
-            raise ValueError("RunningHub 工作流注册表不得内置副本 ID")
+        wid = spec.get("workflow_id") if isinstance(spec, dict) else None
+        if not isinstance(spec, dict) or not isinstance(wid, str) or not re.fullmatch("[0-9]+", wid):
+            raise ValueError("RunningHub 工作流注册表缺少有效的公开默认 workflow_id")
         if spec.get("prompt_mode") not in VALID_PROMPT_MODES:
             raise ValueError("RunningHub 工作流注册表提示词模式无效")
     return data
@@ -175,12 +176,17 @@ def build_workflow_graph(
 REMOTE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
-def workflow_id(cfg, workflow):
+def workflow_id(cfg, workflow, default_id: str | None = None):
     name = "RUNNINGHUB_WORKFLOW_ID_" + workflow.split("-")[-1].upper()
-    value = cfg.get(name) or cfg.get("RUNNINGHUB_WORKFLOW_ID", "")
-    if not re.fullmatch("[0-9]+", value):
+    raw_override = str(cfg.get(name) or "").strip() or str(cfg.get("RUNNINGHUB_WORKFLOW_ID") or "").strip()
+    if raw_override:
+        if not re.fullmatch("[0-9]+", raw_override):
+            raise ValueError(f"请配置纯数字 {name} 或 RUNNINGHUB_WORKFLOW_ID")
+        return raw_override
+    fallback = default_id if default_id is not None else get_workflow_spec(workflow)[1]["workflow_id"]
+    if not isinstance(fallback, str) or not re.fullmatch("[0-9]+", fallback):
         raise ValueError(f"请配置纯数字 {name} 或 RUNNINGHUB_WORKFLOW_ID")
-    return value
+    return fallback
 
 
 def account(key):
@@ -201,7 +207,7 @@ def graph(plan, names, seed):
 def prepare(cfg, spec, args, p):
     if "megapixels" in args or args.get("upscale_2x"):
         raise ValueError("RunningHub 不支持 megapixels 或 upscale_2x")
-    spec["workflow_id"] = workflow_id(cfg, p["workflow"])
+    spec["workflow_id"] = workflow_id(cfg, p["workflow"], spec.get("workflow_id"))
     aspect, (w, h) = video.jinyu_size(args, spec["sizes"])
     seed = args.get("seed", -1)
     if type(seed) is not int or not -1 <= seed < 2**64:

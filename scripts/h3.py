@@ -80,7 +80,7 @@ def doctor(cfg, args):
     order = config.provider_order(cfg)
     report = dict(python=sys.version.split()[0], ffmpeg=video.ffmpeg_bin(), ffprobe=video.ffprobe_bin(),
                   env_files=list(map(str, cfg.env_files)), data_dir=str(cfg.data_dir), provider_order=order,
-                  providers={})
+                  workbench=dict(cfg.workbench), providers={})
     for name in [args.provider] if args.provider else config.PROVIDERS:
         module = tasks.PROVIDERS[name]
         item = report["providers"][name] = {"ready": False, "workflows": {}}
@@ -95,18 +95,28 @@ def doctor(cfg, args):
                     module.load_and_verify_graph(spec)
                     details.update(instance_type=spec["instance_type"], sizes=spec["sizes"], mystic_strength=0.35)
                     try:
-                        runninghub.workflow_id(cfg, workflow)
+                        resolved_wid = runninghub.workflow_id(cfg, workflow, spec.get("workflow_id"))
                         details["configured"] = True
-                    except ValueError:
+                        details["workflow_id_source"] = "public_default" if resolved_wid == spec.get("workflow_id") else "override"
+                    except ValueError as exc:
                         details["configured"] = False
+                        details["error"] = str(exc)
                 else:
                     details.update(gpu_model=spec["gpu_model"], configured=True, aspects=list(spec["aspect_options"]))
                 item["workflows"][workflow] = details
             key = config.api_key(cfg, name)
+            source = cfg.key_source(name.upper() + "_API_KEY")
+            if source:
+                item["config_source"] = source
+            if module is runninghub and cfg.get("RUNNINGHUB_CNY_PER_POINT"):
+                rate = runninghub.http.number(cfg.get("RUNNINGHUB_CNY_PER_POINT"))
+                if not rate:
+                    raise ValueError("RUNNINGHUB_CNY_PER_POINT 须为有限正数")
+                item["cny_per_point"] = rate
             if args.remote:
                 item.update(module.account(key))
             if not any(w["configured"] for w in item["workflows"].values()):
-                raise ValueError("未配置有效 RunningHub 副本 ID")
+                raise ValueError("未配置有效 RunningHub 工作流 ID")
             item["ready"] = True
         except (ValueError, KeyError, RuntimeError, OSError) as exc:
             item["error"] = str(exc)

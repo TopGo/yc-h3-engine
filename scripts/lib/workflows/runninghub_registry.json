@@ -2,7 +2,7 @@
   "default": "jinyu-hybrid",
   "workflows": {
     "jinyu-hybrid": {
-      "workflow_id": null,
+      "workflow_id": "2109907990638850050",
       "graph_file": "jinyu-hybrid.json",
       "prompt_mode": "ref2va",
       "tasks": [
@@ -106,7 +106,7 @@
       }
     },
     "jinyu-combat": {
-      "workflow_id": null,
+      "workflow_id": "2109907990638850050",
       "graph_file": "jinyu-combat.json",
       "prompt_mode": "ref2va",
       "tasks": [
