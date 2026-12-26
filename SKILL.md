@@ -22,14 +22,14 @@ python3 "<skill_dir>/scripts/h3.py" [全局参数] <子命令> ...
 按需读取以下参考文档，避免一次性塞入无关细节：
 - 首次装 FFmpeg/Python、配置密钥、沙盒无主目录或排查 `.env` 优先级 → 读 [references/setup.md](references/setup.md)
 - 使用晨羽按次 5090、查双钱包余额、算价或排障 → 读 [references/chenyu.md](references/chenyu.md)
-- 使用 RunningHub Plus、可选覆盖工作流 ID、用参考视频/自定义宽高/步数/种子 → 读 [references/runninghub.md](references/runninghub.md)
+- 使用 RunningHub Plus、参考视频、自定义宽高/步数/种子或积分折算 → 读 [references/runninghub.md](references/runninghub.md)
 - 提示词校验报错、`batch.json` 清单格式、推荐项目目录布局 → 读 [references/prompt-validation.md](references/prompt-validation.md)
 
 ## 渠道与工作流速查
 
 - **怎么选渠道**：
   - 优先快速上手、无参考视频、想人民币按次结算或需要最多 9 图 / 二倍放大 → 选 **晨羽（`chenyu`）**。
-  - 需要参考视频、自定义宽高、小数秒数、`--steps`/`--seed`/`--mystic-strength`、或需要支持取消在途订单 → 选 **RunningHub（`runninghub`）**（默认内置公开工作流 ID，填消费级 Key 即可用）。
+  - 需要参考视频、自定义宽高、小数秒数、`--steps`/`--seed`/`--mystic-strength`、或需要支持取消在途订单 → 选 **RunningHub（`runninghub`）**（已内置公开工作流，填消费级 Key 即可用）。
 - **怎么选工作流**：默认 `jinyu-hybrid`（文戏/常规镜头）；武打或高速动作镜头用 `--workflow jinyu-combat`（注意武打提示词避开 `bunny_crisp_motion`，可能引入兔耳）。
 - **怎么选任务类型**：无参考素材自动推断 `t2v`，有任意图片/音频/视频素材（包括单图）自动推断 `r2v`。
 

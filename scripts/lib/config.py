@@ -309,10 +309,9 @@ def load_config(
 
 
 PROVIDERS = ("chenyu", "runninghub")
-FIELDS = ("CHENYU_API_KEY", "RUNNINGHUB_API_KEY", "RUNNINGHUB_WORKFLOW_ID",
+FIELDS = ("CHENYU_API_KEY", "RUNNINGHUB_API_KEY",
           "RUNNINGHUB_CNY_PER_POINT", "YC_H3_PROVIDER_ORDER")
-OPTIONAL = ("RUNNINGHUB_WORKFLOW_ID_HYBRID", "RUNNINGHUB_WORKFLOW_ID_COMBAT",
-            "YC_H3_DATA_DIR",
+OPTIONAL = ("YC_H3_DATA_DIR",
             "YC_H3_CHENYU_MAX_CONCURRENCY", "YC_H3_CHENYU_MAX_INFLIGHT",
             "YC_H3_RUNNINGHUB_MAX_CONCURRENCY")
 
@@ -373,8 +372,6 @@ def initialize(args):
             api_key(values, field.split("_")[0])
         elif field == "YC_H3_PROVIDER_ORDER":
             provider_order(values)
-        elif "WORKFLOW_ID" in field and not re.fullmatch("[0-9]+", value):
-            raise ValueError("副本 ID 必须为纯数字")
         elif "MAX_" in field and (not value.isdecimal() or int(value) <= 0):
             raise ValueError("并发与在途上限须为正整数")
         elif field.endswith("_PER_POINT"):

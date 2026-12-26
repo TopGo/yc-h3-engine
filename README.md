@@ -28,7 +28,7 @@
 
 | 维度 | 晨羽按次（`chenyu`） | RunningHub Plus（`runninghub`） |
 |---|---|---|
-| 接入方式 | 只需 `CHENYU_API_KEY`，内置「YZ金鱼-MiniMax H3 终极篇-文武双全」公开工作流，开箱即用 | 只需消费级 `RUNNINGHUB_API_KEY`，默认内置「YZ金鱼-MiniMax H3 终极篇-文武双全」公开工作流（个人副本 ID 可选覆盖） |
+| 接入方式 | 只需 `CHENYU_API_KEY`，内置「YZ金鱼-MiniMax H3 终极篇-文武双全」公开工作流，开箱即用 | 只需消费级 `RUNNINGHUB_API_KEY`，内置「YZ金鱼-MiniMax H3 终极篇-文武双全」公开工作流，开箱即用 |
 | 计费与估价 | 人民币按次结算（默认文戏 5 秒 1.5 MP 约 0.30 元） | 按积分/币消耗（默认 12 步 5 秒约 42.6 积分；可配 `RUNNINGHUB_CNY_PER_POINT` 折算人民币） |
 | 时长范围 | 1–15 秒整数 | 0.2–15 秒（支持小数） |
 | 画面规格 | 8 种预设画幅 + `megapixels`（0.2–2.0，默认 1.5），支持 `--upscale-2x` | 预设 16:9 / 9:16 / 1:1，或自定义 32 倍数宽高（最长边 1664） |

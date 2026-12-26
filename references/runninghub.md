@@ -1,15 +1,14 @@
 # RunningHub Plus 48GB（`runninghub`）
 
-## 1. 开通 API Key（开箱即用，个人副本 ID 可选覆盖）
+## 1. 开通 API Key（开箱即用）
 
 1. 登录 [RunningHub](https://www.runninghub.cn)，在控制台 API 管理中开通 **消费级-会员** API Key（直达入口：`https://www.runninghub.cn/call-api/bill-task?tab=keys&type=consumer`，**切勿误选「企业级-共享」Key**），确保具备「工作流调用、上传、查询与取消」权限且账户有可用付费积分/会员币。
-2. 本 Skill 已内置 [YZ金鱼公开工作流](https://www.runninghub.cn/post/2109907990638850050) 的完整 API 节点图与默认公开 `workflow_id`（`2109907990638850050`），提交时会携带完整节点图 JSON，**通常只需配置 `RUNNINGHUB_API_KEY` 即可直接使用，无需手动复制副本**。
-3. **可选覆盖**：如果你需要换成自己保存的工作流副本（或遇到平台策略变动需用个人副本），可在 RunningHub 将上述公开工作流保存到自己的工作流，复制个人副本的纯数字 ID，按 [setup.md](setup.md) 写入 `RUNNINGHUB_WORKFLOW_ID`（文戏和武打分开管理时可分别配置 `RUNNINGHUB_WORKFLOW_ID_HYBRID` 与 `RUNNINGHUB_WORKFLOW_ID_COMBAT`，优先级高于通用值）。
-4. 联网检查配额与任务数：
+2. 本 Skill 已内置 [YZ金鱼公开工作流](https://www.runninghub.cn/post/2109907990638850050) 的完整 API 节点图与公开工作流 ID（`2109907990638850050`），提交时会携带完整节点图 JSON，**只需配置 `RUNNINGHUB_API_KEY` 即可直接使用，无需复制或管理个人副本**。
+3. 联网检查配额与任务数：
    ```sh
    python3 "<skill_dir>/scripts/h3.py" doctor --provider runninghub --remote --json
    ```
-   会返回 `remainPoint`、`remainCoins`、`currentTaskCounts` 以及 `workflow_id_source`（`public_default` 或 `override`）等字段。
+   会返回 `remainPoint`、`remainCoins`、`currentTaskCounts` 等字段。
 
 ## 2. 支持参数与素材规范
 

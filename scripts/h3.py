@@ -93,14 +93,8 @@ def doctor(cfg, args):
                                seconds=[spec["min_seconds"], spec["max_seconds"]])
                 if module is runninghub:
                     module.load_and_verify_graph(spec)
-                    details.update(instance_type=spec["instance_type"], sizes=spec["sizes"], mystic_strength=0.35)
-                    try:
-                        resolved_wid = runninghub.workflow_id(cfg, workflow, spec.get("workflow_id"))
-                        details["configured"] = True
-                        details["workflow_id_source"] = "public_default" if resolved_wid == spec.get("workflow_id") else "override"
-                    except ValueError as exc:
-                        details["configured"] = False
-                        details["error"] = str(exc)
+                    details.update(instance_type=spec["instance_type"], configured=True,
+                                   sizes=spec["sizes"], mystic_strength=0.35)
                 else:
                     details.update(gpu_model=spec["gpu_model"], configured=True, aspects=list(spec["aspect_options"]))
                 item["workflows"][workflow] = details
@@ -115,8 +109,6 @@ def doctor(cfg, args):
                 item["cny_per_point"] = rate
             if args.remote:
                 item.update(module.account(key))
-            if not any(w["configured"] for w in item["workflows"].values()):
-                raise ValueError("未配置有效 RunningHub 工作流 ID")
             item["ready"] = True
         except (ValueError, KeyError, RuntimeError, OSError) as exc:
             item["error"] = str(exc)

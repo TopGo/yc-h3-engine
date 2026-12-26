@@ -33,7 +33,7 @@ python3 "<skill_dir>/scripts/h3.py" init --local --update
 
 ### 方式 B：用户把密钥发给 Agent 代写入（可选便捷方式）
 
-如果用户选择在对话中直接提供密钥（如需要覆盖默认工作流，也可一并提供纯数字副本 ID），Agent **必须严格按以下安全步骤处理**：
+如果用户选择在对话中直接提供密钥，Agent **必须严格按以下安全步骤处理**：
 
 1. 仅把用户**本次新提供的键值**写成 UTF-8 JSON 文件，存放到**系统临时目录**（严禁放到项目目录或仓库内）。
 2. 调用：
@@ -60,7 +60,6 @@ python3 "<skill_dir>/scripts/h3.py" init --local --update
 支持的配置项如下（GitHub 开源仓库另附 `.env.example` 模板）：
 - `CHENYU_API_KEY`：晨羽 API Key
 - `RUNNINGHUB_API_KEY`：RunningHub 消费级-会员 API Key
-- `RUNNINGHUB_WORKFLOW_ID`：可选，覆盖默认的公开工作流 ID（`2109907990638850050`）；分开管理时可用 `RUNNINGHUB_WORKFLOW_ID_HYBRID` 与 `RUNNINGHUB_WORKFLOW_ID_COMBAT`（均须纯数字）
 - `RUNNINGHUB_CNY_PER_POINT`：可选，RunningHub 单积分折合人民币汇率，配后自动输出人民币估价与实扣
 - `YC_H3_PROVIDER_ORDER`：默认渠道顺位，默认 `chenyu,runninghub`
 - `YC_H3_DATA_DIR`：断点与流水数据目录，默认 `~/.yc-h3-engine`

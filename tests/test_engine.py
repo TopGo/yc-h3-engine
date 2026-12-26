@@ -25,8 +25,7 @@ from lib import runninghub, chenyu
 TEXT = "integrated_multimodal_description: [Shot 1] Wind\noverall_soundscape: wind\nnon_diegetic_music: N/A"
 REF = ("subject_definitions: A\nsummary: A\nretention_analysis: A\ndetailed_description: [Shot 1] A"
        "\noverall_soundscape: rain\nnon_diegetic_music: N/A")
-ENV = {"CHENYU_API_KEY": "mock-chenyu-only", "RUNNINGHUB_API_KEY": "mock-running-only",
-       "RUNNINGHUB_WORKFLOW_ID": "12345"}
+ENV = {"CHENYU_API_KEY": "mock-chenyu-only", "RUNNINGHUB_API_KEY": "mock-running-only"}
 
 
 class Offline(unittest.TestCase):
@@ -274,21 +273,21 @@ class Offline(unittest.TestCase):
         self.assertNotIn("secret", result["reason"])
 
     def test_graph_and_billing(self):
-        self.assertEqual(runninghub.workflow_id({}, "jinyu-hybrid"), "2109907990638850050")
-        self.assertEqual(
-            runninghub.workflow_id({"RUNNINGHUB_WORKFLOW_ID_HYBRID": "   ", "RUNNINGHUB_WORKFLOW_ID": "6789"},
-                                   "jinyu-hybrid"),
-            "6789",
-        )
-        with self.assertRaises(ValueError):
-            runninghub.workflow_id({"RUNNINGHUB_WORKFLOW_ID": "not-digits"}, "jinyu-hybrid")
-        cfg = dict(ENV, RUNNINGHUB_WORKFLOW_ID_COMBAT="99")
-        self.assertEqual(runninghub.workflow_id(cfg, "jinyu-combat"), "99")
-        for spec in runninghub.load_registry()["workflows"].values():
+        for name, spec in runninghub.load_registry()["workflows"].items():
             self.assertEqual(spec["workflow_id"], "2109907990638850050")
             graph = runninghub.build_workflow_graph(spec, prompt=TEXT, image_names=[], audio_names=[],
                                                      seconds=5, aspect="16:9", seed=123, mystic_strength=.9)
             self.assertEqual(graph["400"]["inputs"]["strength_model"], .9)
+            plan = batch.prepare(self.cfg, {"out": str(self.out), "prompt": TEXT, "workflow": name}, "runninghub")
+            body = runninghub.payload(plan, {"images": [], "audios": [], "videos": []}, "sub-1")
+            self.assertEqual(body["workflowId"], "2109907990638850050")
+        for unsupported in ("RUNNINGHUB_WORKFLOW_ID", "RUNNINGHUB_WORKFLOW_ID_HYBRID",
+                            "RUNNINGHUB_WORKFLOW_ID_COMBAT"):
+            with patch.object(sys, "stdin", io.StringIO(json.dumps({unsupported: "12345"}))):
+                self.cli("init", "--from-stdin-json", code=1)
+        bad_init_file = self.root / "legacy-wid.json"
+        bad_init_file.write_text(json.dumps({"RUNNINGHUB_WORKFLOW_ID": "12345"}), encoding="utf-8")
+        self.cli("init", "--from-json-file", bad_init_file, code=1)
         for field in ("consumePoint", "consumePoints", "chargedPoint"):
             data = dict(fileType="mp4", fileUrl="https://example.invalid", consumePoints=3)
             data[field] = 5
@@ -535,12 +534,17 @@ class Offline(unittest.TestCase):
             self.assertEqual(deliver.call_args.args[2], "fake")
         self.assertEqual(self.cli("ledger", "summary")["actual_cny"], .32)
 
-    def test_rate_and_workflow_override(self):
-        env = dict(ENV, RUNNINGHUB_CNY_PER_POINT="0.01", RUNNINGHUB_WORKFLOW_ID_HYBRID="6789")
+    def test_runninghub_rate_and_builtin_workflow(self):
+        # Legacy workflow ID env vars (including non-digit values in old .env) are ignored; built-in ID is always used.
+        env = dict(ENV, RUNNINGHUB_CNY_PER_POINT="0.01", RUNNINGHUB_WORKFLOW_ID="bad-id",
+                   RUNNINGHUB_WORKFLOW_ID_HYBRID="6789", RUNNINGHUB_WORKFLOW_ID_COMBAT="9999")
         self.cfg = config.load_config(cwd=self.root, data_dir=self.data, environ=env)
-        plan = batch.prepare(self.cfg, {"out": str(self.out), "prompt": TEXT}, "runninghub")
-        self.assertEqual(plan["spec"]["workflow_id"], "6789")
-        self.assertEqual(plan["quote"]["estimated_cny"], .426)
+        doc = self.cli("doctor", "--provider", "runninghub")
+        self.assertTrue(doc["providers"]["runninghub"]["ready"])
+        for wf in ("jinyu-hybrid", "jinyu-combat"):
+            plan = batch.prepare(self.cfg, {"out": str(self.out), "prompt": TEXT, "workflow": wf}, "runninghub")
+            self.assertEqual(plan["spec"]["workflow_id"], "2109907990638850050")
+            self.assertEqual(plan["quote"]["estimated_cny"], .426)
         self.cli("gen", "--provider", "runninghub", "--prompt", TEXT, "--out", self.out,
                  "--max-cny", .4, "--max-points", 100, code=3)
 
@@ -574,18 +578,12 @@ class Offline(unittest.TestCase):
         self.assertTrue(report["workbench"]["detected"])
         self.assertEqual(report["providers"]["runninghub"]["config_source"], "workbench")
         self.assertTrue(report["providers"]["runninghub"]["ready"])
-        self.assertEqual(report["providers"]["runninghub"]["workflows"]["jinyu-hybrid"]["workflow_id_source"],
-                         "public_default")
+        self.assertTrue(report["providers"]["runninghub"]["workflows"]["jinyu-hybrid"]["configured"])
+        self.assertNotIn("workflow_id_source", report["providers"]["runninghub"]["workflows"]["jinyu-hybrid"])
         self.assertNotIn(secret, json.dumps(report))
         zero_cfg_quote = self.cli("preflight", "--provider", "runninghub", "--prompt", TEXT, "--out", self.out)
         self.assertEqual(zero_cfg_quote["status"], "ready")
         self.assertEqual(zero_cfg_quote["selected_provider"], "runninghub")
-
-        # Invalid workflow ID override must fail doctor cleanly instead of falling back silently.
-        self.cfg = config.load_config(cwd=project_dir, data_dir=self.data,
-                                      environ={"RUNNINGHUB_WORKFLOW_ID": "bad-id"})
-        bad_wid = self.cli("doctor", "--provider", "runninghub")
-        self.assertFalse(bad_wid["providers"]["runninghub"]["ready"])
 
         # Explicit environment variable wins over workbench fallback.
         cfg_env = config.load_config(cwd=project_dir, data_dir=self.data,
