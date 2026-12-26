@@ -6,7 +6,7 @@
 
 仅需 **Python 3.10+ 标准库** 与 **FFmpeg / FFprobe**（需支持 `libx264` 和 `AAC`），不依赖任何第三方 Python 包。
 
-- 校验环境：`python3 "<skill_dir>/scripts/h3.py" doctor --json`（Windows 可用 `py -3`）。
+- 校验环境：`python3 "<skill_dir>/scripts/h3.py" doctor --json`（Windows 可用 `py -3`）。返回结果已包含 `ffmpeg_encoders`（`libx264` 与 `aac`）可用性检查。
 - 若 `doctor` 提示缺少 `ffmpeg` 或 `ffprobe`：先征得用户同意再由 Agent 协助安装：
   - macOS：`brew install ffmpeg`
   - Windows：`winget install -e --id Gyan.FFmpeg --accept-source-agreements --accept-package-agreements`（装完刷新当前会话 `PATH` 或重启终端后再跑 `doctor`）
@@ -43,7 +43,7 @@ python3 "<skill_dir>/scripts/h3.py" init --local --update
    （按需加 `--local` 或全局 `--env-file`；所有全局参数必须放在子命令 `init` 之前。）
 3. **无论命令成功还是失败，立即删除该临时 JSON 文件。**
 4. 写入完成后运行 `doctor --json`（需要核对余额时加 `--remote`）验证。
-5. **安全红线**：严禁读取已有 `.env` 明文、严禁把密钥拼进命令行参数、严禁打印 `.env` 内容或在回复中复述明文；并提醒用户聊天记录留痕，必要时可随时到对应平台轮换密钥。
+5. **安全红线**：严禁读取或扫描 `.env`、`~/.zshrc`、`~/.bashrc`、`~/.zprofile` 等可能包含密钥的文件（回答密钥来源仅以 `doctor --json` 的 `config_source` 与 `env_files` 为准）、严禁把密钥拼进命令行参数、严禁打印 `.env` 内容或在回复中复述明文；并提醒用户聊天记录留痕，必要时可随时到对应平台轮换密钥。
 
 ## 3. 环境变量与优先级
 

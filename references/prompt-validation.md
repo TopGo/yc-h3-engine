@@ -1,25 +1,25 @@
 # 提示词校验、常见报错与批次清单
 
-写提示词请搭配 [MiniMax 官方 `h3-prompt-writing`](https://github.com/MiniMax-AI/MiniMax-H3/tree/main/.agents/skills/h3-prompt-writing)。本文件说明本执行引擎的离线校验口径、常见报错排查和 `batch.json` 规范。
+写提示词可搭配 [MiniMax 官方 `h3-prompt-writing`](https://github.com/MiniMax-AI/MiniMax-H3/tree/main/.agents/skills/h3-prompt-writing) 等工具。本文件说明本执行引擎的提示词输入契约、离线校验规则、常见报错排查、推荐项目目录布局和 `batch.json` 规范。
 
 ## 1. 提示词结构校验口径
 
 - 必须为 **UTF-8 纯文本**，去掉 Markdown 代码围栏（```` ``` ````）。
 - 每个段名独占行首、使用**英文冒号**（`:`），正文不可为空，首段前不得有额外说明文字。
-- **有素材（`r2v` / `ref2va`）** 依次核对 6 段：
+- **有任意参考素材（`r2v` / `ref2va`，含单张或多张参考图、参考音频或视频）** 一律按 6 段式校验（本引擎不支持原生首帧/尾帧/首尾帧锁帧；传入单张参考图同样走 `r2v` 6 段式，否则 `preflight` 会阻断），依次核对：
   1. `subject_definitions:`
   2. `summary:`
   3. `retention_analysis:`（不得出现说话人编号如 `(S1)`）
   4. `detailed_description:`
   5. `overall_soundscape:`
   6. `non_diegetic_music:`
-- **无素材（`t2v` / `t2va`）** 依次核对 3 段：
+- **无任何参考素材（`t2v` / `t2va`）** 依次核对 3 段：
   1. `integrated_multimodal_description:`
   2. `overall_soundscape:`
   3. `non_diegetic_music:`
 - **镜头时间切点**：正文中 `[Shot 1]` 不带时间戳；后续镜头按序编号并附带严格递增且小于请求秒数的时间戳，例如 `[Shot 2] At 00:01.500,`。
-- **输出帧数**：按 24 fps 向上对齐至 `17k + 5`（例如 5 秒为 124 帧）。
-- **素材编号**：`<Picture N>`、`<Video N>`、`<Audio N>` 均从 `1` 开始编号，对照 `preflight` 返回的 `prompt_bindings` 核实文件与视频伴音槽位。单图同样走 `r2v`。
+- **输出帧数**：按 24 fps 向上对齐至 `17k + 5`（例如请求 5 秒产出 124 帧 ≈ 5.17 秒，属原生规格）。
+- **素材编号**：`<Picture N>`、`<Video N>`、`<Audio N>` 均从 `1` 开始编号，对照 `preflight` 返回的 `prompt_bindings` 核实文件与视频伴音槽位（RunningHub 视频伴音规则见 [runninghub.md](runninghub.md)）。
 
 ## 2. 常见阻断与警告速查
 
@@ -33,20 +33,20 @@
 
 ## 3. 推荐项目目录布局
 
-引擎只按显式路径读取素材，不强制目录结构。已有项目直接沿用原目录，无需搬动文件；从零新建项目或整理多镜批次时，推荐使用以下布局：
+引擎只按显式路径读取素材，不强制目录结构。已有项目目录直接沿用；在多作品工作区根目录（如已有 `projects/`，或仅含 `.agents/`、`.claude/` 等环境目录而无现成作品文件）新建创作时，推荐放到 `projects/<project-slug>/` 下避免平铺混杂。单个项目目录推荐如下布局：
 
 ```text
 <project>/
 ├── batch.json          # 批次清单（清单内相对路径以此文件所在目录为基准）
-├── prompts/            # V01.txt, V02.txt ...
+├── prompts/            # shot.txt / V01.txt, V02.txt ...
 └── assets/
-    ├── images/         # 角色/场景/关键帧参考图
+    ├── images/         # 角色/场景/道具参考图
     ├── audio/          # 参考音频或配音
     ├── videos/         # 参考视频（RunningHub）
     └── clips/          # 输出成片 mp4 与 *_last.png
 ```
 
-- 单镜执行若用户未指定输出路径，默认传入 `--out assets/clips/<名称>.mp4`，并确保 `preflight` 与 `gen` 使用完全相同的 `--out`。
+- 确保 `preflight` 与 `gen` 使用完全相同的 `--out`。
 - `out` 的绝对路径参与断点键与请求摘要计算，批次开始后请固定项目目录位置；若中途移动了整个文件夹，先用 `jobs list` 找到原 `task_key`，再用 `jobs resume <task_key> --out <新路径>` 或 `jobs fetch <task_key> --out <新路径>` 取回已有订单，勿直接重跑批次。
 
 ## 4. `batch.json` 清单格式与示例

@@ -17,7 +17,7 @@
 | 负责 | 不负责 |
 |---|---|
 | 校验已有 H3 提示词与参考素材的格式、绑定和通道限制 | 从零创作或改写 H3 提示词（请先搭配 [MiniMax 官方 `h3-prompt-writing`](https://github.com/MiniMax-AI/MiniMax-H3/tree/main/.agents/skills/h3-prompt-writing)） |
-| 离线估算费用，按用户确认的预算执行单镜或批量出片 | 后期剪辑、加字幕、AI 换人或自动发布 |
+| 基于纯文生（`t2v`）或参考素材（`r2v`）离线估价，按确认预算执行单镜或批量出片 | 原生首帧（I2V）、尾帧（L2V）或首尾帧（FL2V）锁帧；后期剪辑、加字幕、AI 换人或自动发布 |
 | 断线恢复原单、保留费用流水、FFmpeg 技术验片与末帧提取 | 自动判断画面美观度或字幕错字（成片内容仍需人工复核） |
 
 ---
@@ -63,6 +63,8 @@ git clone https://github.com/caoyucheng9510/yc-h3-engine.git ~/.agents/skills/yc
 # Claude Code 用户可放到项目或全局 .claude/skills/
 git clone https://github.com/caoyucheng9510/yc-h3-engine.git ~/.claude/skills/yc-h3-engine
 ```
+
+> **可选配套写词技能**：如需由 AI 从自然语言编写 H3 提示词，可另行安装官方 [`h3-prompt-writing`](https://github.com/MiniMax-AI/MiniMax-H3/tree/main/.agents/skills/h3-prompt-writing)（仅拉取 `.agents/skills/h3-prompt-writing` 子目录即可，无需整仓克隆）。
 
 安装后直接用自然语言对 AI 说：
 - 「帮我检查一下 H3 生成环境和渠道余额」
@@ -114,7 +116,7 @@ python3 scripts/h3.py preflight \
   --out assets/clips/demo_t2v.mp4 \
   --json
 
-# 批量清单预检（与 batch --dry-run 等价）
+# 批量清单预检（与 batch --file examples/batch.example.json --dry-run 等价）
 python3 scripts/h3.py preflight --batch examples/batch.example.json --json
 ```
 

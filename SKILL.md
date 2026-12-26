@@ -7,7 +7,7 @@ compatibility: Windows 10/11、macOS 或 Linux；Python 3.10+ 标准库；ffmpeg
 
 # MiniMax H3 视频生成执行引擎
 
-本 Skill 仅负责**执行与交付**（预检报价 → 预算控制生成 → 断线续拉 → FFmpeg 自动验片），不负责写 H3 提示词。如果用户还没有规范的 H3 提示词，先引导安装 [MiniMax 官方 `h3-prompt-writing`](https://github.com/MiniMax-AI/MiniMax-H3/tree/main/.agents/skills/h3-prompt-writing)，写好后再回到这里执行。
+本 Skill 仅负责**执行与交付**（预检报价 → 预算控制生成 → 断线续拉 → FFmpeg 自动验片），不负责从零写 H3 提示词。如果用户还没有规范的 H3 提示词，先提示其搭配 [MiniMax 官方 `h3-prompt-writing`](https://github.com/MiniMax-AI/MiniMax-H3/tree/main/.agents/skills/h3-prompt-writing) 等工具生成，写好后再回到这里执行。
 
 运行上报只记录阶段进度，严禁夹带用户输入、本地路径、产物、密钥、个人信息或报错正文。
 
@@ -31,7 +31,7 @@ python3 "<skill_dir>/scripts/h3.py" [全局参数] <子命令> ...
   - 优先快速上手、无参考视频、想人民币按次结算或需要最多 9 图 / 二倍放大 → 选 **晨羽（`chenyu`）**。
   - 需要参考视频、自定义宽高、小数秒数、`--steps`/`--seed`/`--mystic-strength`、或需要支持取消在途订单 → 选 **RunningHub（`runninghub`）**（已内置公开工作流，填消费级 Key 即可用）。
 - **怎么选工作流**：默认 `jinyu-hybrid`（文戏/常规镜头）；武打或高速动作镜头用 `--workflow jinyu-combat`（注意武打提示词避开 `bunny_crisp_motion`，可能引入兔耳）。
-- **怎么选任务类型**：无参考素材自动推断 `t2v`，有任意图片/音频/视频素材（包括单图）自动推断 `r2v`。
+- **支持模式与提示词格式**：内置工作流仅支持纯文生（`t2v`，3 段式提示词）与参考素材生视频（`r2v`，6 段式提示词，传入单张或多张参考图/音/视频均自动推断为 `r2v`，详见 [references/prompt-validation.md](references/prompt-validation.md)）；**不支持原生首帧（I2V）、尾帧（L2V）或首尾帧（FL2V）锁帧**——若用户要求锁首帧/首尾帧，先明确告知不支持，仅在用户接受改用参考图引导（`r2v`）时再执行。
 
 ---
 
@@ -44,22 +44,25 @@ python3 "<skill_dir>/scripts/h3.py" doctor --json
 ```
 
 - 需要核对账户余额或配额时，加 `--remote --provider chenyu`（或 `runninghub`）。
-- 缺少 FFmpeg、Python 或渠道未配置时，按 [references/setup.md](references/setup.md) 引导处理。**严禁**读取已有 `.env` 明文、把密钥拼进命令行参数或在回复中复述明文。
+- `doctor --json` 已返回 `ffmpeg_encoders`（`libx264` / `aac` 可用性）、渠道就绪状态与配置来源。缺少依赖或渠道未配置时，按 [references/setup.md](references/setup.md) 引导处理。
+- 严禁读取或扫描 `.env` 及 shell 配置文件中的密钥明文；回答密钥来源仅以 `doctor --json` 的 `config_source` 与 `env_files` 为准，严禁把密钥拼进命令行参数或在回复中复述明文。
 - `doctor` 检查通过且至少一个视频渠道 `ready` 为 `true` 时，上报自定义事件 `env_ready`。
 
 ## 2. 离线预检与报价（必做，只读零费用）
 
-发单前必须先跑只读预检，防止因为素材编号绑错、时长超限或格式问题白花钱：
+发单前先跑只读预检，防止因为素材编号绑错、时长超限或格式问题白花钱：
+
+- **项目目录组织**：用户已指定路径或当前已在独立项目目录内时直接沿用；若在多作品工作区根目录新建创作（如已有 `projects/`，或仅含 `.agents/`、`.claude/` 等环境目录而无现成作品文件），默认新建 `projects/<project-slug>/` 并用 `<project-slug>` 作为 `--tag`（目录结构见 [references/prompt-validation.md](references/prompt-validation.md)）。
 
 ```sh
-# 单镜预检（用户未指定输出路径时，默认传入 --out assets/clips/<名称>.mp4）
+# 单镜预检
 python3 "<skill_dir>/scripts/h3.py" preflight --provider chenyu --prompt-file prompts/shot.txt --image assets/images/cast.png --out assets/clips/shot.mp4 --json
 
 # 批量预检（与 batch --file batch.json --dry-run --json 等价）
 python3 "<skill_dir>/scripts/h3.py" preflight --batch batch.json --json
 ```
 
-- **不强搬用户已有目录**：已有项目沿用原路径；新建项目或整理批次时按 [references/prompt-validation.md](references/prompt-validation.md) 组织（`prompts/`、`batch.json`、`assets/{images,audio,videos,clips}/`）。保持 `preflight` 与后续 `gen` 的 `--out` 路径完全一致，否则会改变断点键。
+- 保持 `preflight` 与后续 `gen` 的 `--out` 路径完全一致，否则会改变断点键。
 - 向用户用中文清晰汇总以下 6 项后再请确认：
   1. 选定渠道与工作流（以及是否跳过过其他渠道、原因是什么）
   2. 素材编号绑定核对（`<Picture N>` / `<Audio N>` / `<Video N>` 分别对应哪个文件）
@@ -84,6 +87,8 @@ python3 "<skill_dir>/scripts/h3.py" batch --file batch.json --max-points 100 --c
 
 - **为什么必须传预算上限**：`--max-cny` / `--max-points` 是本次新单的软顶，按「已结算 + 在途预留 + 下一单估价」决定是否发下一单；未结算项暂按估价占位，未定价项无法预留（必须另获用户明确同意后才可传 `--allow-unpriced`），实际结算可能略超软顶。触顶后停止发新单，已发出的订单继续收尾。
 - **严禁自动重试失败单或偷偷换通道重发**：避免同一镜头被重复扣费。
+- **长耗时等待策略**：H3 云端生成单镜通常需 **2–8 分钟**；运行期间 `stderr` 会输出轻量状态心跳并更新断点 `remote_status`（`stdout` 保持纯 JSON）。宜使用较长等待窗口或异步后台等待，避免每隔二三十秒高频轮询；若超时中断，改用 `jobs resume` 续拉。
+- **直接交付原片**：H3 帧数按 24 fps 向上对齐至 `17k + 5`（如请求 5 秒产出 124 帧 ≈ 5.17 秒），属模型原生规格而非时长错误。验片通过后直接交付原片，勿未经用户要求自行裁剪或二次重编码。
 - 完成后向用户汇报：成片路径（重名会自动递增 `_v2` 不覆盖旧片）、末帧路径（若启用）、实扣金额与未结算/未知项、未完成或 `skipped_budget` 项的原因，并提醒人工检查画面内容与字幕。
 - 单镜 `gen` 或批跑 `batch` 至少有一条新成片通过 FFmpeg 验片落盘时，上报自定义事件 `video_delivered`（纯复用已有成片不触发）。
 
