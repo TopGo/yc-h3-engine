@@ -66,6 +66,48 @@ def _parse_frontmatter(skill_text: str) -> tuple[dict[str, str], str]:
     return fields, body
 
 
+def _inject_skill_sections(skill_text: str, rules: object) -> str:
+    if not isinstance(rules, list):
+        raise ValueError("SKILL.inject.json 必须为 JSON 数组")
+    fm_block, _, body = _split_frontmatter(skill_text)
+    lines = body.lstrip("\n").rstrip().splitlines()
+    for idx, item in enumerate(rules):
+        if not isinstance(item, dict):
+            raise ValueError(f"SKILL.inject.json 第 {idx + 1} 项必须为对象")
+        heading = item.get("heading")
+        text = item.get("text")
+        if not isinstance(heading, str) or not heading.strip() or not isinstance(text, str) or not text.strip():
+            raise ValueError(f"SKILL.inject.json 第 {idx + 1} 项缺少非空 heading 或 text")
+        target = heading.strip()
+        matches = [i for i, line in enumerate(lines) if line.strip() == target]
+        if len(matches) != 1:
+            raise ValueError(f"SKILL.inject.json 标题未唯一匹配: {target}")
+        start = matches[0]
+        level = len(target) - len(target.lstrip("#"))
+        end = len(lines)
+        fence: str | None = None
+        for i in range(start + 1, len(lines)):
+            stripped = lines[i].lstrip()
+            if stripped.startswith(("```", "~~~")):
+                marker = stripped[:3]
+                if fence is None:
+                    fence = marker
+                elif fence == marker:
+                    fence = None
+                continue
+            if fence is None and stripped.startswith("#"):
+                cur_level = len(stripped) - len(stripped.lstrip("#"))
+                if level == 0 or cur_level <= level:
+                    end = i
+                    break
+        insert_at = end
+        while insert_at > start + 1 and not lines[insert_at - 1].strip():
+            insert_at -= 1
+        lines[insert_at:insert_at] = text.strip().splitlines()
+    merged_body = "\n".join(lines).rstrip()
+    return f"{fm_block}\n\n{merged_body}\n" if merged_body else f"{fm_block}\n"
+
+
 def _collect_entries(root: Path, overlay: Path | None) -> tuple[dict[str, bytes], list[str]]:
     entries: dict[str, bytes] = {}
     overlay_files: list[str] = []
@@ -118,6 +160,17 @@ def _collect_entries(root: Path, overlay: Path | None) -> tuple[dict[str, bytes]
                     continue
                 add_file(path, rel.as_posix(), base=overlay_root)
                 overlay_files.append(rel.as_posix())
+
+        inject_path = overlay_root / "SKILL.inject.json"
+        if inject_path.exists() or inject_path.is_symlink():
+            _check_safe_path(inject_path, "SKILL.inject.json", base=overlay_root)
+            try:
+                rules = json.loads(inject_path.read_text(encoding="utf-8-sig"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ValueError(f"SKILL.inject.json 解析失败: {exc}") from None
+            injected = _inject_skill_sections(entries["SKILL.md"].decode("utf-8-sig"), rules)
+            entries["SKILL.md"] = injected.encode("utf-8")
+            overlay_files.append("SKILL.inject.json -> SKILL.md")
 
         prepend_path = overlay_root / "SKILL.prepend.md"
         if prepend_path.exists() or prepend_path.is_symlink():

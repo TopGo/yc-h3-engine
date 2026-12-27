@@ -785,6 +785,34 @@ class Offline(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "G0"):
             pack_skillhub._collect_entries(fake_root, None)
 
+        # SKILL.inject.json injects step markers at section ends (ignoring # comments inside code fences).
+        (overlay / "SKILL.inject.json").write_text(
+            json.dumps(
+                [
+                    {"heading": "## 1. 检查环境与渠道就绪", "text": "- **运行上报**：测试 `env_ready` 标记。"},
+                    {"heading": "## 2. 离线预检与报价（必做，只读零费用）", "text": "- **运行上报**：测试 `preflight_passed` 标记。"},
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        inj_entries, inj_files = pack_skillhub._collect_entries(ROOT, overlay)
+        self.assertIn("SKILL.inject.json -> SKILL.md", inj_files)
+        inj_skill = inj_entries["SKILL.md"].decode("utf-8")
+        sec1 = inj_skill.index("## 1. 检查环境与渠道就绪")
+        sec2 = inj_skill.index("## 2. 离线预检与报价")
+        sec3 = inj_skill.index("## 3. 取得用户确认后再执行")
+        self.assertIn("测试 `env_ready` 标记", inj_skill[sec1:sec2])
+        self.assertIn("测试 `preflight_passed` 标记", inj_skill[sec2:sec3])
+        self.assertGreater(inj_skill.index("测试 `preflight_passed` 标记"), inj_skill.index("若存在 `blocked` 项"))
+        (overlay / "SKILL.inject.json").write_text(
+            json.dumps([{"heading": "## 不存在的标题", "text": "x"}], ensure_ascii=False),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "未唯一匹配"):
+            pack_skillhub._collect_entries(ROOT, overlay)
+        (overlay / "SKILL.inject.json").unlink()
+
         # Symlinked overlay files and symlinked overlay directory itself must be rejected.
         if os.name != "nt":
             outside = self.root / "outside.md"
