@@ -584,8 +584,8 @@ def last_frame(path, frames):
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".png", delete=False) as f:
         staged = Path(f.name)
     try:
-        default_ffmpeg(["-v", "error", "-y", "-i", str(path), "-vf", f"select=eq(n\\,{frames-1})",
-                        "-frames:v", "1", "-update", "1", str(staged)])
+        default_ffmpeg(["-v", "error", "-y", "-protocol_whitelist", "file,pipe", "-i", str(path),
+                        "-vf", f"select=eq(n\\,{frames-1})", "-frames:v", "1", "-update", "1", str(staged)])
         if not staged.stat().st_size:
             raise ValueError("未提取到末帧")
         return str(publish_no_clobber(staged, wanted))

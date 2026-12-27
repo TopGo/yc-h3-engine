@@ -1,5 +1,6 @@
 """Serialize order creation per logical target. Never hold a task lock while polling."""
 import json
+import os
 import re
 import sys
 import tempfile
@@ -11,7 +12,8 @@ from pathlib import Path
 
 from . import chenyu, runninghub, ledger, http_util as http, video_common as video
 from .config import api_key, credential_fingerprint
-from .fsutil import (atomic_write_json, ensure_real_path, file_lock, publish_no_clobber,
+from .fsutil import (atomic_write_json, ensure_real_subpath, file_lock, mkdir_safe,
+                     publish_no_clobber, read_bytes_no_follow, resolve_relative_subpath,
                      sha256_bytes, sha256_file)
 
 PROVIDERS = {"chenyu": chenyu, "runninghub": runninghub}
@@ -64,13 +66,27 @@ def slot(cfg, provider):
             time.sleep(0.25)
 
 
-def output_path(value):
-    path = ensure_real_path(value, expect_dir=False)
+def output_path(value, *, base=None):
+    root = Path(base).resolve() if base is not None else Path.cwd().resolve()
+    path = resolve_relative_subpath(root, value, label="输出路径 out")
     if path.suffix.lower() != ".mp4" or not path.stem.strip():
         raise ValueError("out 必须是 .mp4 路径")
+    if path.exists() and not path.is_file():
+        raise ValueError("输出路径不能是目录")
     if not next(p for p in path.parents if p.exists()).is_dir():
         raise ValueError("输出目录无效")
     return path
+
+
+def managed_output_path(base, value):
+    if not isinstance(value, (str, os.PathLike)):
+        raise ValueError("输出路径 out 必须是字符串路径")
+    root = Path(base).resolve()
+    raw = Path(os.fspath(value))
+    if raw.is_absolute():
+        checked = ensure_real_subpath(root, raw, label="输出路径 out")
+        return output_path(checked.relative_to(root), base=root)
+    return output_path(raw, base=root)
 
 
 def task_path(cfg, name):
@@ -111,8 +127,20 @@ def public(record):
     return {k: v for k, v in record.items() if k not in ("submit_payload", "fingerprint", "request_hash")}
 
 
-def delivered(record):
-    return record["state"] == "delivered" and Path(record["artifact_path"]).is_file()
+def delivered(record, *, base=None):
+    if record["state"] != "delivered":
+        return False
+    artifact = record.get("artifact_path")
+    if not isinstance(artifact, (str, os.PathLike)) or not os.fspath(artifact):
+        return False
+    if base is not None:
+        try:
+            path = managed_output_path(base, artifact)
+        except ValueError:
+            return False
+    else:
+        path = Path(artifact)
+    return not path.is_symlink() and path.is_file()
 
 
 def validate_existing(record, plan, force):
@@ -145,7 +173,7 @@ def reserve(cfg, plan, tag):
                     fingerprint=credential_fingerprint(api_key(cfg, provider)))
 
 
-def prepare_payload(plan, record, key):
+def prepare_payload(plan, record, key, *, base=None):
     provider = record["provider"]
     names = {}
     # Upload only the exact bytes checked here, even if a source is edited mid-request.
@@ -153,8 +181,16 @@ def prepare_payload(plan, record, key):
     for items in plan["media"].values():
         for item in items:
             path = item["path"]
+            if base is not None:
+                try:
+                    path = ensure_real_subpath(base, path, label="参考素材")
+                except ValueError as exc:
+                    raise Conflict(str(exc)) from None
             if path not in sources:
-                sources[path] = path.read_bytes()
+                try:
+                    sources[path] = read_bytes_no_follow(path, label="参考素材")
+                except ValueError as exc:
+                    raise Conflict(str(exc)) from None
             if sha256_bytes(sources[path]) != item["sha256"]:
                 raise Conflict("预检后素材发生变化，请重新报价")
     for slot_name, items in plan["media"].items():
@@ -221,7 +257,8 @@ def restore(cfg, record, key, action, remote):
 
 
 def deliver(cfg, r, url, wanted, key):
-    wanted.parent.mkdir(parents=True, exist_ok=True)
+    wanted = managed_output_path(cfg.cwd, wanted)
+    mkdir_safe(cfg.cwd, wanted.parent, label="输出目录")
     with tempfile.NamedTemporaryFile(dir=wanted.parent, suffix=".mp4", delete=False) as f:
         tmp = Path(f.name)
     try:
@@ -245,7 +282,8 @@ def deliver(cfg, r, url, wanted, key):
 
 def finish_frame(cfg, r):
     if r.get("save_last_frame") and not Path(r.get("last_frame") or ".").is_file():
-        frame = video.last_frame(Path(r["artifact_path"]), r["frames"])
+        artifact = managed_output_path(cfg.cwd, r["artifact_path"])
+        frame = video.last_frame(artifact, r["frames"])
         save(cfg, r, "delivered", last_frame=frame)
     return public(r)
 
@@ -272,7 +310,7 @@ def wait_result(cfg, record, key, wanted, single):
             current = read(cfg, name)
             if current["submission_id"] != record["submission_id"] or current["state"] in ("failed", "cancelled"):
                 raise Conflict("断点已改变或订单已终止")
-            if delivered(current):
+            if delivered(current, base=cfg.cwd):
                 return finish_frame(cfg, current)
             if result:
                 state, url, cny, points = result
@@ -307,7 +345,7 @@ def wait_result(cfg, record, key, wanted, single):
         current = read(cfg, name)
         if current["submission_id"] != record["submission_id"] or current["state"] in ("failed", "cancelled"):
             raise Conflict("断点已改变或订单已终止")
-        if delivered(current):
+        if delivered(current, base=cfg.cwd):
             return finish_frame(cfg, current)
         _, url, cny, points = completed
         # A later fetch can omit settlement already observed before a failed download.
@@ -323,9 +361,10 @@ def wait_result(cfg, record, key, wanted, single):
 
 
 def execute(cfg, name, *, plan=None, tag=None, force=False, action="resume", out=None, remote=None):
+    checked_out = None
     if out is not None:
-        output_path(out)
-        if cfg.redact(str(out)) != str(out):
+        checked_out = output_path(out, base=cfg.cwd)
+        if cfg.redact(str(checked_out)) != str(checked_out):
             raise ValueError("输出路径含凭据")
     original = read(cfg, name)
     if not plan and not original:
@@ -342,7 +381,7 @@ def execute(cfg, name, *, plan=None, tag=None, force=False, action="resume", out
             if record and not force:
                 if record["provider"] != provider:
                     raise Conflict("通道不匹配")
-                if delivered(record) and remote is None:
+                if delivered(record, base=cfg.cwd) and remote is None:
                     return dict(finish_frame(cfg, record), reused=True)
                 record = restore(cfg, record, key, action, remote)
             else:
@@ -350,12 +389,12 @@ def execute(cfg, name, *, plan=None, tag=None, force=False, action="resume", out
                     raise Conflict("原断点已变化")
                 record = reserve(cfg, plan, tag)
                 try:
-                    body = prepare_payload(plan, record, key)
+                    body = prepare_payload(plan, record, key, base=cfg.cwd)
                 except Exception:
                     save(cfg, record, "failed")
                     raise
                 submit(cfg, record, key, body)
-            wanted = output_path(out or record["out"])
+            wanted = checked_out if checked_out is not None else managed_output_path(cfg.cwd, record["out"])
         return wait_result(cfg, record, key, wanted, action == "fetch")
 
 

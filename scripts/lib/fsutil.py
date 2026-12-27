@@ -8,6 +8,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import tempfile
 import time
 from contextlib import contextmanager
@@ -73,6 +74,8 @@ def file_lock(
     if not math.isfinite(timeout) or timeout < 0:
         raise ValueError("锁超时须为有限非负数")
     path = Path(path)
+    if path.parent.is_symlink():
+        raise ValueError("锁文件目录不能是符号链接")
     path.parent.mkdir(parents=True, exist_ok=True)
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
     if os.name != "nt":
@@ -131,8 +134,8 @@ def publish_no_clobber(
     """Publish a complete sibling file using an atomic, non-replacing operation."""
     if staged.parent.resolve() != wanted.parent.resolve() or staged == wanted:
         raise ValueError("成片暂存文件须与目标文件同目录且使用不同路径")
-    if staged.is_symlink():
-        raise ValueError("成片暂存文件不能是符号链接")
+    if staged.is_symlink() or wanted.parent.is_symlink():
+        raise ValueError("成片暂存文件与输出目录不能是符号链接")
     with staged.open("r+b") as stream:
         stream.flush()
         os.fsync(stream.fileno())
@@ -176,11 +179,135 @@ def ensure_real_path(
     return checked
 
 
-def ensure_real_subpath(base: Path | str, target: Path | str) -> Path:
-    root = Path(base).expanduser().resolve()
-    checked = Path(target).expanduser().resolve()
+def _check_no_symlinks_under(root: Path, rel: Path, label: str = "路径") -> None:
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"{label}不能包含符号链接：{rel}")
+
+
+def _validate_path_segments(text: str, *, label: str, allow_absolute: bool = False) -> None:
+    if not isinstance(text, str) or not text.strip() or "\x00" in text:
+        raise ValueError(f"{label}不能为空或含非法字符")
+    if text != text.strip():
+        raise ValueError(f"{label}不能包含首尾空白：{text!r}")
+    segments = re.split(r"[\\/]+", text)
+    for idx, seg in enumerate(segments):
+        if not seg:
+            continue
+        if allow_absolute and idx == 0 and re.fullmatch(r"[A-Za-z]:", seg):
+            continue
+        if seg != seg.strip():
+            raise ValueError(f"{label}路径段不能包含首尾空白：{text!r}")
+        if seg == "..":
+            raise ValueError(f"{label}不能包含 ..：{text}")
+        if seg != "." and (seg.endswith((" ", ".")) or seg.rstrip(" .") in ("", ".", "..")):
+            raise ValueError(f"{label}包含非法路径段：{text}")
+
+
+def read_bytes_no_follow(path: Path | str, *, label: str = "文件") -> bytes:
+    target = Path(path)
+    if target.is_symlink():
+        raise ValueError(f"{label}不能是符号链接：{target}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(target, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"{label}不能是符号链接：{target}") from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label}必须是普通文件：{target}")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            return stream.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def ensure_real_subpath(base: Path | str, target: Path | str, *, label: str = "路径") -> Path:
+    if not isinstance(target, (str, os.PathLike)):
+        raise ValueError(f"{label}必须是字符串路径")
+    text = os.fspath(target)
+    _validate_path_segments(text, label=label, allow_absolute=True)
+    raw_base = Path(base)
+    root = raw_base.resolve()
+    raw = Path(text)
+    if not raw.is_absolute():
+        if text.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", text) or raw.drive or raw.anchor:
+            raise ValueError(f"{label}不在受管目录内：{target}")
+        rel = raw
+    else:
+        rel = None
+        for candidate_root in (root, raw_base) if raw_base.is_absolute() else (root,):
+            try:
+                rel = raw.relative_to(candidate_root)
+                break
+            except ValueError:
+                continue
+        if rel is None:
+            raise ValueError(f"{label}不在受管目录内：{target}")
+    _check_no_symlinks_under(root, rel, label=label)
+    checked = (root / rel).resolve()
     if not checked.is_relative_to(root):
-        raise ValueError(f"路径不在受管目录内：{target}")
+        raise ValueError(f"{label}不在受管目录内：{target}")
+    _check_no_symlinks_under(root, checked.relative_to(root), label=label)
+    return checked
+
+
+def resolve_relative_subpath(
+    base: Path | str,
+    value: Path | str,
+    *,
+    label: str = "路径",
+    allow_root: bool = False,
+) -> Path:
+    if not isinstance(value, (str, os.PathLike)):
+        raise ValueError(f"{label}必须是字符串路径")
+    text = os.fspath(value)
+    _validate_path_segments(text, label=label, allow_absolute=False)
+    if text.startswith("~"):
+        raise ValueError(f"{label}不能使用 ~ 路径：{text}")
+    if text.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", text):
+        raise ValueError(f"{label}必须为受控目录内的相对路径：{text}")
+    raw = Path(text)
+    if raw.is_absolute() or raw.drive or raw.anchor:
+        raise ValueError(f"{label}必须为受控目录内的相对路径：{text}")
+    if ".." in raw.parts:
+        raise ValueError(f"{label}不能包含 ..：{text}")
+    if not raw.parts and not allow_root:
+        raise ValueError(f"{label}必须指向受控目录内的具体路径：{text}")
+    root = Path(base).resolve()
+    _check_no_symlinks_under(root, raw, label=label)
+    checked = ensure_real_subpath(root, root / raw, label=label)
+    if not allow_root and checked == root:
+        raise ValueError(f"{label}必须指向受控目录内的具体路径：{text}")
+    return checked
+
+
+def mkdir_safe(base: Path | str, directory: Path | str, *, label: str = "目录") -> Path:
+    root = Path(base).resolve()
+    checked = ensure_real_subpath(root, directory, label=label)
+    cur = root
+    for part in checked.relative_to(root).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"{label}不能包含符号链接：{cur}")
+        try:
+            cur.mkdir()
+        except FileExistsError:
+            if cur.is_symlink():
+                raise ValueError(f"{label}不能包含符号链接：{cur}") from None
+            if not cur.is_dir():
+                raise ValueError(f"{label}无效：{cur}") from None
     return checked
 
 

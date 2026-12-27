@@ -4,12 +4,24 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
-from .fsutil import atomic_write_bytes, file_lock, is_secret_key, redact_data, sha256_bytes
+from .fsutil import (
+    _validate_path_segments,
+    atomic_write_bytes,
+    ensure_real_subpath,
+    file_lock,
+    is_secret_key,
+    mkdir_safe,
+    read_bytes_no_follow,
+    redact_data,
+    resolve_relative_subpath,
+    sha256_bytes,
+)
 
 _ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*")
 _DOUBLE_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
@@ -25,6 +37,77 @@ def default_data_dir() -> Path:
 
 def global_env_path() -> Path:
     return default_data_dir() / ".env"
+
+
+def _validate_env_filename(path: Path, label: str) -> None:
+    name = path.name
+    if not (name == ".env" or name.startswith(".env.") or path.suffix.lower() == ".env"):
+        raise ValueError(f"{label} 须使用 .env 或 *.env 文件名")
+
+
+def resolve_env_file(working_dir: Path, env_file: Path | str, *, label: str = "--env-file") -> Path:
+    path = resolve_relative_subpath(working_dir, env_file, label=label)
+    _validate_env_filename(path, label)
+    if path.exists() and not path.is_file():
+        raise ValueError(f"{label} 必须是普通文件")
+    return path
+
+
+def resolve_data_dir(base: Path, raw_dir: Path | str, *, label: str) -> Path:
+    path = resolve_relative_subpath(base, raw_dir, label=label)
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"{label} 必须是目录")
+    return path
+
+
+def _checked_default_data_dir() -> Path:
+    raw = default_data_dir()
+    if raw.is_symlink():
+        raise ValueError("默认数据目录不能是符号链接")
+    if raw.exists() and not raw.is_dir():
+        raise ValueError("默认数据目录必须是目录")
+    return raw.resolve()
+
+
+def _resolve_init_json_file(working_dir: Path, raw_value: Path | str) -> Path:
+    if not isinstance(raw_value, (str, os.PathLike)):
+        raise ValueError("--from-json-file 必须是字符串路径")
+    text = os.fspath(raw_value)
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("未找到 --from-json-file 指定的 JSON 文件")
+    _validate_path_segments(text, label="--from-json-file", allow_absolute=True)
+    if text.startswith("~"):
+        raise ValueError("--from-json-file 不能使用 ~ 路径")
+    raw = Path(text)
+    if raw.suffix.lower() != ".json":
+        raise ValueError("--from-json-file 必须是 .json 文件")
+    if not raw.is_absolute() and not raw.drive and not raw.anchor and not text.startswith(("/", "\\")):
+        checked = resolve_relative_subpath(working_dir, raw, label="--from-json-file")
+    else:
+        temp_roots: list[tuple[Path, Path]] = []
+        primary_tmp = Path(tempfile.gettempdir())
+        temp_roots.append((primary_tmp, primary_tmp.resolve()))
+        if os.name != "nt" and Path("/tmp").is_dir():
+            temp_roots.append((Path("/tmp"), Path("/tmp").resolve()))
+        checked = None
+        for raw_root, resolved_root in temp_roots:
+            for candidate_root in (raw_root, resolved_root):
+                try:
+                    rel = raw.relative_to(candidate_root)
+                except ValueError:
+                    continue
+                if rel.parts:
+                    checked = resolve_relative_subpath(resolved_root, rel, label="--from-json-file")
+                    break
+            if checked is not None:
+                break
+        if checked is None:
+            raise ValueError("--from-json-file 仅允许当前目录内的相对 .json 路径或系统临时目录内的 .json 文件")
+    if not checked.is_file():
+        raise ValueError("未找到 --from-json-file 指定的 JSON 文件")
+    if checked.stat().st_size > 65_536:
+        raise ValueError("--from-json-file 文件过大")
+    return checked
 
 
 def _parse_line(line: str, line_number: int) -> tuple[str, str, str] | None:
@@ -65,8 +148,11 @@ def _parse_env(text: str) -> dict[str, str]:
 
 def read_env_file(path: Path | str) -> dict[str, str]:
     """Read a UTF-8 .env file without modifying process settings or disk."""
+    target = Path(path)
+    if target.parent.is_symlink() or target.is_symlink():
+        raise ValueError(".env 不能是符号链接")
     try:
-        raw = Path(path).expanduser().read_bytes().decode("utf-8-sig")
+        raw = read_bytes_no_follow(target, label=".env").decode("utf-8-sig")
     except UnicodeDecodeError:
         raise ValueError(".env 必须为 UTF-8 编码") from None
     return _parse_env(raw)
@@ -74,7 +160,11 @@ def read_env_file(path: Path | str) -> dict[str, str]:
 
 def update_env_file(path: Path | str, updates: Mapping[str, str], *, overwrite: bool = False) -> Path:
     """Atomically create or update .env, preserving existing keys by default."""
-    target = Path(path).expanduser().absolute()
+    target = Path(path)
+    if not target.is_absolute():
+        target = Path.cwd().resolve() / target
+    if target.parent.is_symlink() or target.is_symlink():
+        raise ValueError(".env 不能是符号链接")
     for key, value in updates.items():
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or not isinstance(value, str):
             raise ValueError(".env 更新须使用有效键名与字符串值")
@@ -194,11 +284,12 @@ def _load_workbench_fallback(working_dir: Path, environ: Mapping[str, str]) -> t
     if raw_data_dir:
         candidate = _safe_expanduser(raw_data_dir)
         if candidate is not None:
-            if not candidate.is_absolute():
-                candidate = data_dir_base / candidate
             try:
-                data_dir_path = candidate.resolve()
-            except OSError:
+                if not candidate.is_absolute():
+                    data_dir_path = resolve_relative_subpath(data_dir_base, candidate, label="workbench data_dir")
+                elif not candidate.is_symlink():
+                    data_dir_path = candidate.resolve()
+            except (OSError, ValueError):
                 data_dir_path = None
     info: dict[str, object] = {
         "detected": True,
@@ -225,7 +316,11 @@ def _load_workbench_fallback(working_dir: Path, environ: Mapping[str, str]) -> t
         return {}, info
     if not key_path.is_absolute():
         key_path = data_dir_path / key_path
-    if key_path.is_symlink() or not key_path.is_file():
+    try:
+        key_path = ensure_real_subpath(data_dir_path, key_path, label="workbench runninghub_key_file")
+    except ValueError:
+        return {}, info
+    if not key_path.is_file():
         return {}, info
     try:
         if key_path.stat().st_size > 4096:
@@ -243,7 +338,7 @@ def load_config(
     cwd: Path | str | None = None, environ: Mapping[str, str] | None = None,
 ) -> EngineConfig:
     """Merge independent config sources by key without creating anything."""
-    working_dir = Path(cwd or Path.cwd()).expanduser().resolve()
+    working_dir = Path(cwd or Path.cwd()).resolve()
     environment = dict(os.environ if environ is None else environ)
     wb_values, wb_info = _load_workbench_fallback(working_dir, environment)
     layers: list[tuple[Mapping[str, str], Path, str]] = []
@@ -255,7 +350,7 @@ def load_config(
         global_candidate: Path | None = global_env_path()
     except (RuntimeError, OSError):
         global_candidate = None
-    explicit = working_dir / Path(env_file).expanduser() if env_file is not None else None
+    explicit = resolve_env_file(working_dir, env_file) if env_file is not None else None
     for candidate, required, allow_denied, source_name in (
         (global_candidate, False, True, "global_env"),
         (working_dir / ".env", False, False, "local_env"),
@@ -293,14 +388,14 @@ def load_config(
                 if key == "YC_H3_DATA_DIR":
                     data_dir_base = base
     if data_dir is not None:
-        root = (working_dir / Path(data_dir).expanduser()).resolve()
+        root = resolve_data_dir(working_dir, data_dir, label="--data-dir")
     elif (selected_dir := values.get("YC_H3_DATA_DIR")) is not None:
-        root = (data_dir_base / Path(selected_dir).expanduser()).resolve()
+        root = resolve_data_dir(data_dir_base, selected_dir.strip(), label="YC_H3_DATA_DIR")
     else:
         try:
-            root = default_data_dir().resolve()
+            root = _checked_default_data_dir()
         except (RuntimeError, OSError):
-            root = (working_dir / ".yc-h3-engine").resolve()
+            root = resolve_data_dir(working_dir, ".yc-h3-engine", label="默认数据目录")
     return EngineConfig(
         root, working_dir, tuple(env_files), MappingProxyType(values),
         _secret_values(layer for layer, _, _ in layers),
@@ -334,15 +429,20 @@ def api_key(cfg, provider):
 def initialize(args):
     import getpass
     import sys
+    working_dir = Path.cwd().resolve()
+    if args.env_file is not None:
+        target_env = resolve_env_file(working_dir, args.env_file)
+    elif args.local:
+        target_env = working_dir / ".env"
+        if target_env.is_symlink():
+            raise ValueError(".env 不能是符号链接")
+    else:
+        target_env = global_env_path()
+        if target_env.parent.is_symlink() or target_env.is_symlink():
+            raise ValueError(".env 不能是符号链接")
     json_file = getattr(args, "from_json_file", None)
     if json_file is not None:
-        if not str(json_file).strip():
-            raise ValueError("未找到 --from-json-file 指定的 JSON 文件")
-        source = Path(json_file).expanduser()
-        if source.is_symlink():
-            raise ValueError("JSON 配置文件不能是符号链接")
-        if not source.is_file():
-            raise ValueError("未找到 --from-json-file 指定的 JSON 文件")
+        source = _resolve_init_json_file(working_dir, json_file)
         try:
             raw = source.read_bytes().decode("utf-8-sig")
             data = json.loads(raw)
@@ -372,6 +472,8 @@ def initialize(args):
             api_key(values, field.split("_")[0])
         elif field == "YC_H3_PROVIDER_ORDER":
             provider_order(values)
+        elif field == "YC_H3_DATA_DIR":
+            resolve_data_dir(target_env.parent, value, label="YC_H3_DATA_DIR")
         elif "MAX_" in field and (not value.isdecimal() or int(value) <= 0):
             raise ValueError("并发与在途上限须为正整数")
         elif field.endswith("_PER_POINT"):
@@ -380,7 +482,6 @@ def initialize(args):
                     raise ValueError
             except ValueError:
                 raise ValueError("积分折算率须为有限正数") from None
-    path = args.env_file
-    if path is None:
-        path = Path(".env") if args.local else global_env_path()
-    return {"env_file": str(update_env_file(path, values, overwrite=args.update))}
+    if args.env_file is not None:
+        mkdir_safe(working_dir, target_env.parent, label="--env-file 目录")
+    return {"env_file": str(update_env_file(target_env, values, overwrite=args.update))}

@@ -51,7 +51,7 @@ python3 "<skill_dir>/scripts/h3.py" init --local --update
 
 | 优先级 | 来源 | 说明 |
 |---|---|---|
-| 1（最高） | 全局参数 `--env-file <路径>` | 显式指定配置文件（放在子命令之前） |
+| 1（最高） | 全局参数 `--env-file <路径>` | 显式指定配置文件（放在子命令之前；须为当前工作目录内 `.env` / `*.env` 相对路径，禁 `~`、绝对路径、`..` 与符号链接） |
 | 2 | 当前工作目录 `./.env` | 项目级独立配置 |
 | 3 | 用户主目录 `~/.yc-h3-engine/.env` | 全局默认配置（文件权限 `0600`） |
 | 4 | 进程环境变量 | Shell 导出的环境变量 |
@@ -62,7 +62,7 @@ python3 "<skill_dir>/scripts/h3.py" init --local --update
 - `RUNNINGHUB_API_KEY`：RunningHub 消费级-会员 API Key
 - `RUNNINGHUB_CNY_PER_POINT`：可选，RunningHub 单积分折合人民币汇率，配后自动输出人民币估价与实扣
 - `YC_H3_PROVIDER_ORDER`：默认渠道顺位，默认 `chenyu,runninghub`
-- `YC_H3_DATA_DIR`：断点与流水数据目录，默认 `~/.yc-h3-engine`
+- `YC_H3_DATA_DIR`：断点与流水数据目录，默认 `~/.yc-h3-engine`（显式配置 `--data-dir` 或 `YC_H3_DATA_DIR` 时须为受控目录内相对路径，禁 `~`、绝对路径、`..` 与符号链接）
 - `YC_H3_CHENYU_MAX_CONCURRENCY` / `YC_H3_CHENYU_MAX_INFLIGHT`：晨羽并发与在途上限（默认 `10` / `60`）
 - `YC_H3_RUNNINGHUB_MAX_CONCURRENCY`：RunningHub 并发上限（默认 `3`）
 

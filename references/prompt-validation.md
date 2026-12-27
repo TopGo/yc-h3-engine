@@ -81,6 +81,7 @@
 
 规则要点：
 - 顶层可以是含 `items` 的对象，也可以直接是 `items` 数组；所有相对路径均从 `batch.json` 所在目录算起。
+- 路径安全边界：`batch.json`、单镜与批次内的素材、`prompt_file`（限 `.txt`/`.md`）、`out`（限 `.mp4`）及 `jobs --out` 均须为当前工作目录或批次目录内的相对路径，禁止 `~`、绝对路径、`..` 与符号链接。
 - 每条记录提供 `prompt` 或 `prompt_file`（二选一），`out` 必填。
 - 单镜 CLI 参数去掉 `--` 并将连字符改下划线即可写入清单（如 `--mystic-strength` → `mystic_strength`）；参考文件用 `images`、`audios`、`videos` 数组。
 - `id` 省略时默认 `item_01` 起；断点默认按输出路径定位，也可用 `job_key` 指定唯一标识（批内不可重复）。命令行 `--provider` 与 `--tag` 优先于清单顶层值。

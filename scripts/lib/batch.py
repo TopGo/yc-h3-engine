@@ -7,11 +7,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import config, tasks, video_common as video, runninghub
-from .fsutil import sha256_file, sha256_bytes
+from .fsutil import resolve_relative_subpath, sha256_file, sha256_bytes
 
 FLAGS = {"no_music", "save_last_frame", "upscale_2x", "mute_reference_video"}
 OPTIONS = {"workflow", "task", "seconds", "aspect", "width", "height", "megapixels", "steps",
            "seed", "mystic_strength", "out", "job_key", "prompt", "prompt_file", "id", *FLAGS, *video.MEDIA_LISTS}
+PROMPT_SUFFIXES = {".txt", ".md"}
+MAX_PROMPT_BYTES = 1_000_000
 SUFFIXES = {"images": {".png", ".jpg", ".jpeg", ".webp"},
             "audios": {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac"},
             "videos": {".mp4", ".mov", ".mkv", ".webm"}}
@@ -31,7 +33,7 @@ def media_inputs(args, base, provider, spec, seconds):
             raise ValueError(f"{provider} 的 {slot} 必须为列表，最多 {caps[slot]} 项")
         media[slot] = []
         for filename in files:
-            path = (base / Path(filename).expanduser()).absolute()
+            path = resolve_relative_subpath(base, filename, label=f"{slot} 文件")
             if path.suffix.lower() not in allowed or not path.is_file() or not path.stat().st_size:
                 raise ValueError(f"缺少或不支持的 {slot} 文件 {path.name}")
             if provider == "chenyu" and path.stat().st_size > 100_000_000:
@@ -100,19 +102,24 @@ def candidate(cfg, args, base, provider, prompt, out, task):
 
 
 def prepare(cfg, args, provider=None, base=None, force=False, require_out=True):
-    base = base or Path.cwd()
+    base = Path(base).resolve() if base is not None else cfg.cwd
     if not isinstance(args, dict) or set(args) - OPTIONS:
         raise ValueError("镜头含不支持的字段")
     if any(type(args[k]) is not bool for k in FLAGS & set(args)):
         raise ValueError("开关参数须为布尔值")
     if not args.get("out") and require_out:
         raise ValueError("缺少 out (.mp4)")
-    out = tasks.output_path(base / Path(args["out"]).expanduser()) if args.get("out") else None
+    out = tasks.output_path(args["out"], base=base) if args.get("out") else None
     if ("prompt" in args) == ("prompt_file" in args):
         raise ValueError("prompt 和 prompt_file 必须二选一")
     prompt = args.get("prompt")
     if "prompt_file" in args:
-        prompt = (base / Path(args["prompt_file"]).expanduser()).read_text(encoding="utf-8-sig")
+        prompt_path = resolve_relative_subpath(base, args["prompt_file"], label="prompt_file")
+        if prompt_path.suffix.lower() not in PROMPT_SUFFIXES or not prompt_path.is_file():
+            raise ValueError("prompt_file 必须为当前/批次目录内的 .txt 或 .md 文件")
+        if prompt_path.stat().st_size > MAX_PROMPT_BYTES:
+            raise ValueError("prompt_file 文件过大")
+        prompt = prompt_path.read_text(encoding="utf-8-sig")
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("提示词不能为空")
     prompt = video.apply_no_music_policy(prompt.strip(), args.get("no_music"))
@@ -147,7 +154,7 @@ def prepare(cfg, args, provider=None, base=None, force=False, require_out=True):
         plan["previous_id"] = old["submission_id"]
     if old and not force:
         q["checkpoint"] = old["state"]
-        if tasks.delivered(old):
+        if tasks.delivered(old, base=cfg.cwd):
             q.update(status="delivered", artifact_path=old["artifact_path"])
         elif old["fingerprint"] != config.credential_fingerprint(config.api_key(cfg, name)):
             raise tasks.Conflict("请恢复原单密钥后再续拉")
@@ -155,8 +162,10 @@ def prepare(cfg, args, provider=None, base=None, force=False, require_out=True):
 
 
 def load(cfg, path, provider=None):
-    path = Path(path).expanduser().absolute()
-    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    batch_path = resolve_relative_subpath(cfg.cwd, path, label="批次文件")
+    if batch_path.suffix.lower() != ".json" or not batch_path.is_file():
+        raise ValueError("批次文件必须为当前目录内的 .json 文件")
+    data = json.loads(batch_path.read_text(encoding="utf-8-sig"))
     if isinstance(data, list):
         data = {"items": data}
     if not isinstance(data, dict) or set(data) - {"items", "defaults", "provider", "tag"}:
@@ -176,7 +185,7 @@ def load(cfg, path, provider=None):
             if not isinstance(label, str) or not label or label in ids:
                 raise ValueError("id 必须是唯一非空字符串")
             ids.add(label)
-            plan = prepare(cfg, defaults | item, provider or data.get("provider"), path.parent)
+            plan = prepare(cfg, defaults | item, provider or data.get("provider"), batch_path.parent)
             q = plan["quote"]
             if q["task_key"] in keys:
                 raise ValueError("批内任务键重复")

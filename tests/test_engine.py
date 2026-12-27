@@ -35,13 +35,18 @@ class Offline(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.data = self.root / "state"
         self.out = self.root / "clip.mp4"
+        self.out_rel = "clip.mp4"
         self.file = self.root / "batch.json"
+        self.file_rel = "batch.json"
+        old_cwd = Path.cwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, old_cwd)
         for mock in (patch.dict(os.environ, ENV, clear=False),
                      patch.object(config, "global_env_path", return_value=self.root / "global.env"),
                      patch.object(urllib.request.OpenerDirector, "open", side_effect=AssertionError("offline"))):
             mock.start()
             self.addCleanup(mock.stop)
-        self.cfg = config.load_config(data_dir=self.data, cwd=self.root, environ=ENV)
+        self.cfg = config.load_config(data_dir="state", cwd=self.root, environ=ENV)
 
     def cli(self, *argv, code=0):
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -55,7 +60,7 @@ class Offline(unittest.TestCase):
         return json.loads(stdout.getvalue())
 
     def plan(self, **changes):
-        return batch.prepare(self.cfg, dict({"out": str(self.out), "prompt": TEXT}, **changes), "chenyu")
+        return batch.prepare(self.cfg, dict({"out": self.out_rel, "prompt": TEXT}, **changes), "chenyu")
 
     def write_batch(self, *items):
         self.file.write_text(json.dumps(dict(provider="chenyu", defaults={"prompt": TEXT}, items=list(items))),
@@ -93,10 +98,10 @@ class Offline(unittest.TestCase):
         self.assertGreaterEqual(len(q["warnings"]), 2)
 
     def test_config_layers_and_init(self):
-        local, custom = self.root / ".env", self.root / "custom"
+        local, custom = self.root / ".env", self.root / "custom.env"
         for path, value in [(config.global_env_path(), "global"), (local, "local"), (custom, "custom")]:
             config.update_env_file(path, {"CHENYU_API_KEY": value})
-        cfg = config.load_config(cwd=self.root, env_file=custom, environ=ENV)
+        cfg = config.load_config(cwd=self.root, env_file="custom.env", environ=ENV)
         self.assertEqual(cfg.get("CHENYU_API_KEY"), "custom")
         self.assertEqual(config.load_config(cwd=self.root).get("CHENYU_API_KEY"), "local")
         with patch.object(sys, "stdin", io.StringIO(json.dumps(ENV))):
@@ -107,12 +112,12 @@ class Offline(unittest.TestCase):
     def test_init_explicit_env_file(self):
         custom = self.root / "custom.env"
         with patch.object(sys, "stdin", io.StringIO(json.dumps(ENV))):
-            result = self.cli("--env-file", custom, "init", "--from-stdin-json")
+            result = self.cli("--env-file", "custom.env", "init", "--from-stdin-json")
         self.assertEqual(result["env_file"], str(custom))
         self.assertEqual(config.read_env_file(custom), ENV)
         self.assertFalse(config.global_env_path().exists())
         with patch.object(config, "update_env_file") as write:
-            error = self.cli("--env-file", custom, "init", "--local", code=1)
+            error = self.cli("--env-file", "custom.env", "init", "--local", code=1)
             self.assertIn("--env-file 与 --local 互斥", error["error"])
             write.assert_not_called()
 
@@ -126,7 +131,7 @@ class Offline(unittest.TestCase):
         payload_file = self.root / "init-secret.json"
         payload = {"CHENYU_API_KEY": "new-key#with-hash", "YC_H3_DATA_DIR": ".yc-h3-engine"}
         payload_file.write_text(json.dumps(payload), encoding="utf-8")
-        result = self.cli("--env-file", env_path, "init", "--from-json-file", payload_file, "--update")
+        result = self.cli("--env-file", "project/.env", "init", "--from-json-file", payload_file, "--update")
         self.assertEqual(result["env_file"], str(env_path))
         saved = config.read_env_file(env_path)
         self.assertEqual(saved["RUNNINGHUB_API_KEY"], "keep-existing")
@@ -158,7 +163,7 @@ class Offline(unittest.TestCase):
             os.chdir(old_cwd)
         self.assertEqual(Path(local_res["env_file"]).resolve(), (sandbox_dir / ".env").resolve())
         self.assertEqual(config.read_env_file(sandbox_dir / ".env")["YC_H3_DATA_DIR"], ".yc-h3-engine")
-        # Simulate unreadable home dir and loading project .env from project cwd or another cwd.
+        # Simulate unreadable home dir and loading project .env from project cwd or workspace parent cwd.
         real_read = config.read_env_file
         def deny_global(path):
             if Path(path) == config.global_env_path():
@@ -166,7 +171,7 @@ class Offline(unittest.TestCase):
             return real_read(path)
         with patch.object(config, "read_env_file", side_effect=deny_global):
             cfg_local = config.load_config(cwd=project, environ={})
-            cfg = config.load_config(cwd=other_cwd, env_file=env_path, environ={})
+            cfg = config.load_config(cwd=self.root, env_file="project/.env", environ={})
         self.assertEqual(cfg_local.data_dir, (project / ".yc-h3-engine").resolve())
         self.assertEqual(cfg.data_dir, (project / ".yc-h3-engine").resolve())
         self.assertEqual(cfg.get("CHENYU_API_KEY"), "new-key#with-hash")
@@ -174,10 +179,8 @@ class Offline(unittest.TestCase):
         config.update_env_file(config.global_env_path(), {"YC_H3_DATA_DIR": "global-state"}, overwrite=True)
         cfg_env_override = config.load_config(cwd=other_cwd, environ={"YC_H3_DATA_DIR": "env-state"})
         self.assertEqual(cfg_env_override.data_dir, (config.global_env_path().parent / "global-state").resolve())
-        cfg_explicit_global = config.load_config(cwd=project, env_file=config.global_env_path(), environ={})
-        self.assertEqual(cfg_explicit_global.data_dir, (config.global_env_path().parent / "global-state").resolve())
-        cfg_cli_dir = config.load_config(cwd=other_cwd, env_file=env_path, data_dir="cli-state", environ={})
-        self.assertEqual(cfg_cli_dir.data_dir, (other_cwd / "cli-state").resolve())
+        cfg_cli_dir = config.load_config(cwd=self.root, env_file="project/.env", data_dir="cli-state", environ={})
+        self.assertEqual(cfg_cli_dir.data_dir, (self.root / "cli-state").resolve())
         # Missing home dir must not crash initial doctor / load_config even before YC_H3_DATA_DIR is set.
         with patch.object(Path, "home", side_effect=RuntimeError("no home")), patch.object(
                 config, "global_env_path", side_effect=RuntimeError("no home")):
@@ -206,7 +209,7 @@ class Offline(unittest.TestCase):
         self.assertFalse(self.data.exists())
 
     def test_budget_gate_no_order(self):
-        flags = ("gen", "--out", self.out, "--prompt", TEXT)
+        flags = ("gen", "--out", self.out_rel, "--prompt", TEXT)
         with patch.object(http, "api") as api:
             self.cli(*flags, code=2)
             self.cli(*flags, "--max-points", 10, code=2)
@@ -219,9 +222,9 @@ class Offline(unittest.TestCase):
 
     def test_batch_readonly_and_block(self):
         self.write_batch({"out": "a.mp4"}, {"out": "b.mp4", "seconds": 99})
-        first = self.cli("preflight", "--batch", self.file, code=3)
-        self.assertEqual(first, self.cli("batch", "--file", self.file, "--dry-run", code=3))
-        self.assertEqual(first, self.cli("batch", "--file", self.file, "--max-cny", 10, code=3))
+        first = self.cli("preflight", "--batch", self.file_rel, code=3)
+        self.assertEqual(first, self.cli("batch", "--file", self.file_rel, "--dry-run", code=3))
+        self.assertEqual(first, self.cli("batch", "--file", self.file_rel, "--max-cny", 10, code=3))
         self.assertEqual(first["items"][0]["out"], str(self.root / "a.mp4"))
         self.assertEqual(first["summary"]["blocked_count"], 1)
         self.assertFalse(self.data.exists())
@@ -229,7 +232,7 @@ class Offline(unittest.TestCase):
     def test_batch_budget_and_failure(self):
         self.write_batch(*[{"out": f"{i}.mp4"} for i in range(4)])
         with patch.object(tasks, "execute", side_effect=[RuntimeError("failure"), {"actual_cny": 0.6}]) as call:
-            report = self.cli("batch", "--file", self.file, "--max-cny", 1, "--concurrency", 1, code=3)
+            report = self.cli("batch", "--file", self.file_rel, "--max-cny", 1, "--concurrency", 1, code=3)
         self.assertEqual(call.call_count, 2)
         self.assertEqual(report["summary"], dict(delivered=1, skipped_budget=2, failed=1, reused=0,
                                                  actual_cny=0.6, actual_points=0))
@@ -262,7 +265,7 @@ class Offline(unittest.TestCase):
             self.plan(prompt=TEXT + " abc")
 
     def test_runninghub_claim_and_cancel(self):
-        flags = ("gen", "--provider", "runninghub", "--prompt", TEXT, "--out", self.out, "--max-points", 50)
+        flags = ("gen", "--provider", "runninghub", "--prompt", TEXT, "--out", self.out_rel, "--max-points", 50)
         with patch.object(http, "api", side_effect=TimeoutError) as api:
             key = self.cli(*flags, code=3)["task_key"]
             self.cli("jobs", "resume", key, code=3)
@@ -281,7 +284,7 @@ class Offline(unittest.TestCase):
             graph = runninghub.build_workflow_graph(spec, prompt=TEXT, image_names=[], audio_names=[],
                                                      seconds=5, aspect="16:9", seed=123, mystic_strength=.9)
             self.assertEqual(graph["400"]["inputs"]["strength_model"], .9)
-            plan = batch.prepare(self.cfg, {"out": str(self.out), "prompt": TEXT, "workflow": name}, "runninghub")
+            plan = batch.prepare(self.cfg, {"out": self.out_rel, "prompt": TEXT, "workflow": name}, "runninghub")
             body = runninghub.payload(plan, {"images": [], "audios": [], "videos": []}, "sub-1")
             self.assertEqual(body["workflowId"], "2109907990638850050")
         for unsupported in ("RUNNINGHUB_WORKFLOW_ID", "RUNNINGHUB_WORKFLOW_ID_HYBRID",
@@ -401,7 +404,7 @@ class Offline(unittest.TestCase):
 
     def test_video_binding_normalization_and_hash(self):
         source = self.clip()
-        args = dict(prompt=REF + " <Video 1> <Audio 1>", videos=[str(source)], out=str(self.out))
+        args = dict(prompt=REF + " <Video 1> <Audio 1>", videos=[source.name], out=self.out_rel)
         plan = batch.prepare(self.cfg, args, "runninghub")
         self.assertEqual(plan["quote"]["prompt_bindings"]["<Audio 1>"]["source"], "<Video 1>")
         plan = batch.prepare(self.cfg, dict(args, mute_reference_video=True, prompt=REF), "runninghub")
@@ -418,7 +421,7 @@ class Offline(unittest.TestCase):
         source = self.clip()
         self.out.write_bytes(b"old")
         flags = ("gen", "--provider", "runninghub", "--width", 96, "--height", 64, "--seconds", .9,
-                 "--save-last-frame", "--prompt", TEXT, "--out", self.out, "--allow-unpriced")
+                 "--save-last-frame", "--prompt", TEXT, "--out", self.out_rel, "--allow-unpriced")
         responses = [{"code": 0, "data": {"taskId": "fake-id"}},
                      {"code": 0, "data": [{"fileType": "mp4", "fileUrl": "unused", "chargedPoint": 7}]}]
         with patch.object(http, "api", side_effect=responses) as api, patch.object(
@@ -433,7 +436,7 @@ class Offline(unittest.TestCase):
 
     def test_batch_recover_and_reuse_without_new_spend(self):
         self.write_batch({"out": "a.mp4"}, {"out": "b.mp4"})
-        plans, _ = batch.load(self.cfg, self.file)
+        plans, _ = batch.load(self.cfg, self.file_rel)
         destination = self.root / "a.mp4"
         destination.write_bytes(b"existing")
         for index, plan in enumerate(plans):
@@ -443,10 +446,10 @@ class Offline(unittest.TestCase):
                     tasks.save(self.cfg, record, "delivered", artifact_path=str(destination))
                 else:
                     tasks.save(self.cfg, record, "submitted", remote_task_id="wfrun_pending")
-        self.assertEqual(self.cli("preflight", "--batch", self.file)["summary"]["estimated_total_cny"], 0)
+        self.assertEqual(self.cli("preflight", "--batch", self.file_rel)["summary"]["estimated_total_cny"], 0)
         with patch.object(chenyu, "submit") as submit, patch.object(tasks, "wait_result", return_value={
                 "state": "delivered", "actual_cny": .2}) as wait:
-            result = self.cli("batch", "--file", self.file, "--max-cny", 0)
+            result = self.cli("batch", "--file", self.file_rel, "--max-cny", 0)
             submit.assert_not_called()
             wait.assert_called_once()
         self.assertEqual(result["summary"]["reused"], 1)
@@ -462,7 +465,7 @@ class Offline(unittest.TestCase):
             return {"actual_cny": .31}
 
         with patch.object(tasks, "execute", side_effect=deliver) as execute:
-            report = self.cli("batch", "--file", self.file, "--max-cny", .60, "--concurrency", 3, code=3)
+            report = self.cli("batch", "--file", self.file_rel, "--max-cny", .60, "--concurrency", 3, code=3)
         self.assertEqual(execute.call_count, 2)
         self.assertEqual(report["summary"]["skipped_budget"], 3)
         self.assertEqual(report["summary"]["actual_cny"], .62)
@@ -470,7 +473,7 @@ class Offline(unittest.TestCase):
     def test_failed_download_fetch_preserves_original_charge(self):
         source = self.clip()
         flags = ("gen", "--provider", "runninghub", "--width", 96, "--height", 64, "--seconds", .9,
-                 "--prompt", TEXT, "--out", self.out, "--allow-unpriced")
+                 "--prompt", TEXT, "--out", self.out_rel, "--allow-unpriced")
         with patch.object(runninghub, "submit", return_value="fake-id") as submit, patch.object(
                 runninghub, "poll", side_effect=[("succeeded", "unused", None, 8),
                                                  ("succeeded", "unused", None, None)]):
@@ -487,7 +490,7 @@ class Offline(unittest.TestCase):
     def test_batch_unpriced_and_points(self):
         self.file.write_text(json.dumps([dict(out="a.mp4", prompt=TEXT, steps=10),
                                          dict(out="b.mp4", prompt=TEXT, steps=12)]), encoding="utf-8")
-        flags = ("batch", "--file", self.file, "--max-points", 42)
+        flags = ("batch", "--file", self.file_rel, "--max-points", 42)
         with patch.object(tasks, "execute", return_value={"actual_points": 8}) as run:
             self.cli(*flags, code=2)
             run.assert_not_called()
@@ -509,7 +512,7 @@ class Offline(unittest.TestCase):
     def test_runninghub_failed_without_data(self):
         for index, reply in enumerate(({"code": 805}, {"code": 805, "data": None})):
             flags = ("gen", "--provider", "runninghub", "--prompt", TEXT, "--out",
-                     self.root / f"failed-{index}.mp4", "--max-points", 50)
+                     f"failed-{index}.mp4", "--max-points", 50)
             with self.subTest(reply=reply), patch.object(runninghub, "submit", side_effect=["first", "second"]) as submit, \
                     patch.object(http, "api", return_value=reply):
                 key = self.cli(*flags, code=1)["task_key"]
@@ -602,14 +605,14 @@ class Offline(unittest.TestCase):
         # Legacy workflow ID env vars (including non-digit values in old .env) are ignored; built-in ID is always used.
         env = dict(ENV, RUNNINGHUB_CNY_PER_POINT="0.01", RUNNINGHUB_WORKFLOW_ID="bad-id",
                    RUNNINGHUB_WORKFLOW_ID_HYBRID="6789", RUNNINGHUB_WORKFLOW_ID_COMBAT="9999")
-        self.cfg = config.load_config(cwd=self.root, data_dir=self.data, environ=env)
+        self.cfg = config.load_config(cwd=self.root, data_dir="state", environ=env)
         doc = self.cli("doctor", "--provider", "runninghub")
         self.assertTrue(doc["providers"]["runninghub"]["ready"])
         for wf in ("jinyu-hybrid", "jinyu-combat"):
-            plan = batch.prepare(self.cfg, {"out": str(self.out), "prompt": TEXT, "workflow": wf}, "runninghub")
+            plan = batch.prepare(self.cfg, {"out": self.out_rel, "prompt": TEXT, "workflow": wf}, "runninghub")
             self.assertEqual(plan["spec"]["workflow_id"], "2109907990638850050")
             self.assertEqual(plan["quote"]["estimated_cny"], .426)
-        self.cli("gen", "--provider", "runninghub", "--prompt", TEXT, "--out", self.out,
+        self.cli("gen", "--provider", "runninghub", "--prompt", TEXT, "--out", self.out_rel,
                  "--max-cny", .4, "--max-points", 100, code=3)
 
     def test_workbench_fallback_and_precedence(self):
@@ -630,7 +633,7 @@ class Offline(unittest.TestCase):
             "data_dir": str(wb_data),
         }), encoding="utf-8")
 
-        cfg = config.load_config(cwd=project_dir, data_dir=self.data, environ={})
+        cfg = config.load_config(cwd=project_dir, data_dir="state", environ={})
         self.assertTrue(cfg.workbench["detected"])
         self.assertEqual(cfg.get("RUNNINGHUB_API_KEY"), secret)
         self.assertEqual(cfg.key_source("RUNNINGHUB_API_KEY"), "workbench")
@@ -645,12 +648,12 @@ class Offline(unittest.TestCase):
         self.assertTrue(report["providers"]["runninghub"]["workflows"]["jinyu-hybrid"]["configured"])
         self.assertNotIn("workflow_id_source", report["providers"]["runninghub"]["workflows"]["jinyu-hybrid"])
         self.assertNotIn(secret, json.dumps(report))
-        zero_cfg_quote = self.cli("preflight", "--provider", "runninghub", "--prompt", TEXT, "--out", self.out)
+        zero_cfg_quote = self.cli("preflight", "--provider", "runninghub", "--prompt", TEXT, "--out", self.out_rel)
         self.assertEqual(zero_cfg_quote["status"], "ready")
         self.assertEqual(zero_cfg_quote["selected_provider"], "runninghub")
 
         # Explicit environment variable wins over workbench fallback.
-        cfg_env = config.load_config(cwd=project_dir, data_dir=self.data,
+        cfg_env = config.load_config(cwd=project_dir, data_dir="state",
                                      environ={"RUNNINGHUB_API_KEY": "explicit-env-key"})
         self.assertEqual(cfg_env.get("RUNNINGHUB_API_KEY"), "explicit-env-key")
         self.assertEqual(cfg_env.key_source("RUNNINGHUB_API_KEY"), "environ")
@@ -658,13 +661,13 @@ class Offline(unittest.TestCase):
         # Outside workbench workspace, fallback stays off.
         plain_dir = self.root / "plain"
         plain_dir.mkdir()
-        cfg_plain = config.load_config(cwd=plain_dir, data_dir=self.data, environ={})
+        cfg_plain = config.load_config(cwd=plain_dir, data_dir="state", environ={})
         self.assertFalse(cfg_plain.workbench["detected"])
         self.assertIsNone(cfg_plain.get("RUNNINGHUB_API_KEY"))
 
         # Invalid RUNNINGHUB_CNY_PER_POINT (including 0) reports provider error cleanly in doctor.
         for bad_rate in ("nan", "0", "-0.1"):
-            self.cfg = config.load_config(cwd=plain_dir, data_dir=self.data,
+            self.cfg = config.load_config(cwd=plain_dir, data_dir="state",
                                           environ=dict(ENV, RUNNINGHUB_CNY_PER_POINT=bad_rate))
             bad_doc = self.cli("doctor", "--provider", "runninghub")
             self.assertFalse(bad_doc["providers"]["runninghub"]["ready"])
@@ -676,9 +679,9 @@ class Offline(unittest.TestCase):
         (rel_wb / "keys" / "runninghub").write_text("rel-wb-secret-key\n", encoding="utf-8")
         (rel_wb / "settings.json").write_text(json.dumps({"runninghub_key_file": "{data}/keys/runninghub"}),
                                               encoding="utf-8")
-        cfg_rel = config.load_config(cwd=project_dir, data_dir=self.data, environ={"CRW_DATA_DIR": "rel-wb"})
+        cfg_rel = config.load_config(cwd=project_dir, data_dir="state", environ={"CRW_DATA_DIR": "rel-wb"})
         self.assertEqual(cfg_rel.get("RUNNINGHUB_API_KEY"), "rel-wb-secret-key")
-        cfg_rel_plain = config.load_config(cwd=plain_dir, data_dir=self.data,
+        cfg_rel_plain = config.load_config(cwd=plain_dir, data_dir="state",
                                            environ={"CRW_DATA_DIR": str(rel_wb.relative_to(self.root))})
         self.assertIsNone(cfg_rel_plain.get("RUNNINGHUB_API_KEY"))
 
@@ -700,7 +703,7 @@ class Offline(unittest.TestCase):
             (sym_wb / "link.key").symlink_to(sym_wb / "real.key")
             (sym_wb / "settings.json").write_text(json.dumps({"runninghub_key_file": str(sym_wb / "link.key")}),
                                                   encoding="utf-8")
-            cfg_sym = config.load_config(cwd=plain_dir, data_dir=self.data, environ={"CRW_DATA_DIR": str(sym_wb)})
+            cfg_sym = config.load_config(cwd=plain_dir, data_dir="state", environ={"CRW_DATA_DIR": str(sym_wb)})
             self.assertIsNone(cfg_sym.get("RUNNINGHUB_API_KEY"))
 
     def test_package_overlay_and_compliance_audit(self):
@@ -838,11 +841,12 @@ class Offline(unittest.TestCase):
         self.assertEqual(cm.exception.code, 2)
 
     def test_examples_preflight_valid(self):
-        q = self.cli("preflight", "--provider", "chenyu", "--prompt-file", ROOT / "examples" / "t2v_shot.txt",
-                     "--out", self.out)
+        self.cfg = config.load_config(cwd=ROOT, data_dir=".yc-h3-test-state", environ=ENV)
+        q = self.cli("preflight", "--provider", "chenyu", "--prompt-file", "examples/t2v_shot.txt",
+                     "--out", "examples/clips/out.mp4")
         self.assertEqual(q["status"], "ready")
         self.assertEqual(q["warnings"], [])
-        b = self.cli("preflight", "--batch", ROOT / "examples" / "batch.example.json")
+        b = self.cli("preflight", "--batch", "examples/batch.example.json")
         self.assertEqual(b["summary"]["blocked_count"], 0)
         self.assertEqual(b["summary"]["ready_count"], 2)
 
@@ -922,7 +926,7 @@ class Offline(unittest.TestCase):
                 patch.object(tasks, "deliver", side_effect=lambda cfg, r, url, wanted, key: tasks.public(
                     tasks.save(cfg, r, "delivered", artifact_path=str(wanted)))):
             code = h3.main(["gen", "--provider", "chenyu", "--prompt", TEXT,
-                            "--out", str(self.out), "--max-cny", "0.5", "--json"])
+                            "--out", self.out_rel, "--max-cny", "0.5", "--json"])
         self.assertEqual(code, 0, stdout.getvalue())
         payload = json.loads(stdout.getvalue())
         self.assertEqual(payload["remote_status"], "succeeded")
@@ -935,8 +939,7 @@ class Offline(unittest.TestCase):
         self.assertNotIn(ENV["CHENYU_API_KEY"], err_text)
 
         # RunningHub single fetches record queued(813) -> running(804) -> processing(empty) -> failed(805).
-        rh_out = self.root / "rh.mp4"
-        rh_plan = batch.prepare(self.cfg, {"out": str(rh_out), "prompt": TEXT}, "runninghub")
+        rh_plan = batch.prepare(self.cfg, {"out": "rh.mp4", "prompt": TEXT}, "runninghub")
         rh_key = rh_plan["quote"]["task_key"]
         with tasks.task_lock(self.cfg, rh_key):
             rh_rec = tasks.reserve(self.cfg, rh_plan, "demo")
@@ -951,3 +954,174 @@ class Offline(unittest.TestCase):
                 self.cli("jobs", "fetch", rh_key, code=expected_code)
             listed = self.cli("jobs", "list", "--provider", "runninghub")["items"]
             self.assertEqual(listed[0]["remote_status"], expected_status)
+
+    def test_s2_path_boundaries_symlinks_and_protocol_whitelist(self):
+        # 1. prompt_file: reject ~, abs, .., disallowed suffix, and symlinks (file & intermediate dir).
+        valid_prompt = self.root / "shot.txt"
+        valid_prompt.write_text(TEXT, encoding="utf-8")
+        md_prompt = self.root / "shot.md"
+        md_prompt.write_text(TEXT, encoding="utf-8")
+        bad_suffix = self.root / "secret.env"
+        bad_suffix.write_text(TEXT, encoding="utf-8")
+        self.assertEqual(self.cli("preflight", "--prompt-file", "shot.txt", "--out", "ok1.mp4")["status"], "ready")
+        self.assertEqual(self.cli("preflight", "--prompt-file", "shot.md", "--out", "ok2.mp4")["status"], "ready")
+        for bad in ("~/shot.txt", str(valid_prompt), "../shot.txt", "..\\shot.txt", "C:\\shot.txt", "secret.env"):
+            self.cli("preflight", "--prompt-file", bad, "--out", "ok.mp4", code=3)
+
+        # 2. out & media & batch.json: reject ~, abs, .., and disallowed batch suffix.
+        source = self.clip()
+        for bad_out in ("~/clip.mp4", str(self.out), "../clip.mp4", "a/../../clip.mp4", "C:clip.mp4"):
+            self.cli("preflight", "--prompt", TEXT, "--out", bad_out, code=3)
+        for bad_media in ("~/source.mp4", str(source), "../source.mp4", "..\\source.mp4"):
+            self.cli("preflight", "--provider", "runninghub", "--prompt", REF + " <Video 1>",
+                     "--video", bad_media, "--out", "ok.mp4", code=3)
+        self.write_batch({"out": "../escape.mp4"})
+        self.cli("preflight", "--batch", "batch.json", code=3)
+        self.write_batch({"out": "ok.mp4", "prompt_file": "../shot.txt"})
+        self.cli("preflight", "--batch", "batch.json", code=3)
+        for bad_batch in ("~/batch.json", str(self.file), "../batch.json", "shot.txt"):
+            self.cli("preflight", "--batch", bad_batch, code=1)
+
+        # 3. jobs resume/fetch --out & tampered checkpoint record["out"]: bounded to cfg.cwd, no symlinks.
+        plan = self.plan()
+        key = plan["quote"]["task_key"]
+        with tasks.task_lock(self.cfg, key):
+            rec = tasks.reserve(self.cfg, plan, None)
+            tasks.save(self.cfg, rec, "submitted", remote_task_id="wfrun_s2")
+        for bad_out in ("~/out.mp4", str(self.out), "../out.mp4"):
+            self.cli("jobs", "fetch", key, "--out", bad_out, code=1)
+        outside = self.root.parent / "outside-evil.mp4"
+        with tasks.task_lock(self.cfg, key):
+            rec = tasks.read(self.cfg, key)
+            tasks.save(self.cfg, rec, "submitted", out=str(outside))
+        with self.assertRaises(ValueError):
+            tasks.deliver(self.cfg, tasks.read(self.cfg, key), "https://example.invalid/x.mp4", outside, "mock")
+        self.assertFalse(outside.exists())
+
+        # 4. --env-file, --data-dir, YC_H3_DATA_DIR, --from-json-file boundaries (default ~/.yc-h3-engine preserved).
+        for bad_env in ("~/.yc-h3-engine/.env", str(self.root / ".env"), "../.env", "shot.txt"):
+            with self.assertRaises(ValueError):
+                config.load_config(cwd=self.root, env_file=bad_env, environ={})
+        for bad_dir in ("~/.yc-h3-engine", str(self.data), "../state", "C:\\state"):
+            with self.assertRaises(ValueError):
+                config.load_config(cwd=self.root, data_dir=bad_dir, environ={})
+            with self.assertRaises(ValueError):
+                config.load_config(cwd=self.root, environ={"YC_H3_DATA_DIR": bad_dir})
+        with patch.object(config, "default_data_dir", return_value=self.root / "default-home-dir"):
+            cfg_default = config.load_config(cwd=self.root, environ={})
+            self.assertEqual(cfg_default.data_dir, (self.root / "default-home-dir").resolve())
+        for bad_json_path in ("~/secret.json", "../secret.json", "/etc/passwd", "/etc/hosts.json"):
+            self.cli("init", "--from-json-file", bad_json_path, code=1)
+
+        # 5. Symlink rejection across all path surfaces (POSIX).
+        if os.name != "nt":
+            ext_dir = self.root.parent / f"ext-{self.root.name}"
+            ext_dir.mkdir(exist_ok=True)
+            self.addCleanup(shutil.rmtree, ext_dir, True)
+            ext_prompt = ext_dir / "p.txt"
+            ext_prompt.write_text(TEXT, encoding="utf-8")
+            ext_env = ext_dir / ".env"
+            ext_env.write_text("CHENYU_API_KEY=ext\n", encoding="utf-8")
+
+            sym_prompt = self.root / "sym.txt"
+            sym_prompt.symlink_to(ext_prompt)
+            self.cli("preflight", "--prompt-file", "sym.txt", "--out", "ok.mp4", code=3)
+
+            sym_dir = self.root / "symdir"
+            sym_dir.symlink_to(ext_dir)
+            self.cli("preflight", "--prompt-file", "symdir/p.txt", "--out", "ok.mp4", code=3)
+            self.cli("preflight", "--prompt", TEXT, "--out", "symdir/evil.mp4", code=3)
+            self.cli("jobs", "fetch", key, "--out", "symdir/evil.mp4", code=1)
+
+            sym_out = self.root / "sym.mp4"
+            sym_out.symlink_to(ext_dir / "target.mp4")
+            self.cli("preflight", "--prompt", TEXT, "--out", "sym.mp4", code=3)
+
+            sym_vid = self.root / "symvid.mp4"
+            sym_vid.symlink_to(source)
+            self.cli("preflight", "--provider", "runninghub", "--prompt", REF + " <Video 1>",
+                     "--video", "symvid.mp4", "--out", "ok.mp4", code=3)
+
+            sym_batch = self.root / "symbatch.json"
+            sym_batch.symlink_to(self.file)
+            self.cli("preflight", "--batch", "symbatch.json", code=1)
+
+            sym_env = self.root / "sym.env"
+            sym_env.symlink_to(ext_env)
+            with self.assertRaises(ValueError):
+                config.load_config(cwd=self.root, env_file="sym.env", environ={})
+            with self.assertRaises(ValueError):
+                config.load_config(cwd=self.root, data_dir="symdir", environ={})
+            with patch.object(config, "default_data_dir", return_value=sym_dir):
+                with self.assertRaises(ValueError):
+                    config.load_config(cwd=self.root, environ={})
+
+        # 6. video_common.last_frame includes -protocol_whitelist file,pipe.
+        captured = {}
+        def fake_ffmpeg(cmd_args, **kwargs):
+            captured["args"] = cmd_args
+            Path(cmd_args[-1]).write_bytes(b"PNG")
+        with patch.object(video, "default_ffmpeg", side_effect=fake_ffmpeg):
+            out_png = video.last_frame(source, 22)
+        self.assertTrue(Path(out_png).is_file())
+        self.assertIn("-protocol_whitelist", captured["args"])
+        idx = captured["args"].index("-protocol_whitelist")
+        self.assertEqual(captured["args"][idx + 1], "file,pipe")
+
+        # 7. Concurrent mkdir_safe on the same new nested directory must not fail with FileExistsError.
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        barrier = threading.Barrier(4)
+        shared_dir = self.root / "concurrent_clips" / "sub"
+        def make_shared(_i):
+            barrier.wait(timeout=5)
+            return fsutil.mkdir_safe(self.root, shared_dir, label="输出目录")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            created = list(pool.map(make_shared, range(4)))
+        self.assertTrue(all(p == shared_dir for p in created))
+        self.assertTrue(shared_dir.is_dir())
+
+        # 8. Windows trailing space/dot & leading whitespace bypass variants and YC_H3_DATA_DIR trimming.
+        for tricky in ("sub/.. ", ". ", "sub/.. .", " ../a", "a/ ../b", "...", "a./clip.mp4", "clip.mp4 "):
+            with self.assertRaises(ValueError, msg=tricky):
+                fsutil.resolve_relative_subpath(self.root, tricky, label="测试路径")
+        with self.assertRaises(ValueError):
+            fsutil.resolve_relative_subpath(self.root, ".", label="测试路径")
+        cfg_ws = config.load_config(cwd=self.root, environ={"YC_H3_DATA_DIR": "  trimmed-state  "})
+        self.assertEqual(cfg_ws.data_dir, (self.root / "trimmed-state").resolve())
+        with self.assertRaises(ValueError):
+            tasks.managed_output_path(self.root, None)
+        with self.assertRaises(ValueError):
+            tasks.managed_output_path(self.root, 123)
+
+        # 9. ensure_real_subpath / managed_output_path reject in-dir symlinks, .., and un-resolved aliases.
+        if os.name != "nt":
+            realdir = self.root / "realdir"
+            realdir.mkdir()
+            in_sym = self.root / "in_symdir"
+            in_sym.symlink_to(realdir)
+            for bypass in (
+                f"{self.root.parent}/sibling/../{self.root.name}/in_symdir/clip.mp4",
+                f"{self.root}/nonexistent/../in_symdir/clip.mp4",
+                "nonexistent/../in_symdir/clip.mp4",
+                str(in_sym / "clip.mp4"),
+            ):
+                with self.assertRaises(ValueError, msg=bypass):
+                    fsutil.ensure_real_subpath(self.root, bypass)
+                with self.assertRaises(ValueError, msg=bypass):
+                    tasks.managed_output_path(self.root, bypass)
+            if str(self.root).startswith("/private/tmp/"):
+                unres_alias = "/tmp/" + str(self.root)[len("/private/tmp/"):] + "/in_symdir/clip.mp4"
+                with self.assertRaises(ValueError):
+                    fsutil.ensure_real_subpath(self.root, unres_alias)
+                with self.assertRaises(ValueError):
+                    tasks.managed_output_path(self.root, unres_alias)
+            # read_env_file rejects directory and symlink cleanly.
+            env_dir = self.root / "dir.env"
+            env_dir.mkdir()
+            with self.assertRaises(ValueError):
+                config.read_env_file(env_dir)
+            # tasks.delivered with base rejects tampered external artifact_path.
+            ext_mp4 = ext_dir / "tampered.mp4"
+            ext_mp4.write_bytes(b"mp4")
+            self.assertFalse(tasks.delivered({"state": "delivered", "artifact_path": str(ext_mp4)}, base=self.root))
