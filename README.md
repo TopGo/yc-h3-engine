@@ -1,14 +1,32 @@
 # YC · MiniMax H3 视频生成引擎（`yc-h3-engine`）
 
-面向短片创作者与 AI 工作流的 **MiniMax H3 视频生成执行引擎**，既可以直接作为 **AI Agent Skill** 安装使用，也可以作为独立命令行工具运行。
+面向短片创作者与 AI 工作流的 **低成本 MiniMax H3 视频生成执行引擎**，既可以直接作为 **AI Agent Skill** 安装使用，也可以作为独立命令行工具运行。
 
-当你已经准备好 MiniMax H3 提示词和参考素材（图片 / 音频 / 视频）时，这个工具负责把「容易出错、容易多扣费」的云端生成流程标准化：
+做 AI 短视频、AI 短剧/漫剧时，商业闭源生视频平台动辄几元到十几元一条，抽卡返工几轮成本就会迅速失控。开源的 **MiniMax H3** 画面质感、人物一致性和原生同期声/音效已经很能打，跑在云端算力平台上**单秒成本能压到 1 毛钱以内**（晨羽 5090 按次生成 5 秒 `1664×928` 准 1080p 视频实测约 **¥0.28–¥0.30**；RunningHub Plus 48GB 约 42.6 积分/5 秒，按会员币折算约 8 分/秒，具体以平台实扣为准）。
 
-- **离线预检与报价**：提交前零费用校验提示词格式、时间切点、`<Picture N>` / `<Audio N>` / `<Video N>` 素材绑定、媒体流与时长限制，并给出单镜和整批估价。
-- **双通道与双工作流**：支持 **晨羽按次 5090** 与 **RunningHub Plus 48GB** 两个云端渠道，内置 **文戏（`jinyu-hybrid`）** 与 **武打（`jinyu-combat`）** 两套工作流。
+本工具把低成本的 MiniMax H3 云端生成做成**免配 ComfyUI 节点、开箱即用、带防超支护栏**的标准化链路：
+
+- **把生视频成本压到 1 毛/秒以内**：支持 **晨羽按次 5090** 与 **RunningHub Plus 48GB** 两个云端渠道，均已内置 **YZ 金鱼文戏（`jinyu-hybrid`）** 与 **武打（`jinyu-combat`）** 公开工作流，无需租整卡、无需配节点、无需自建副本，填好 API Key 就能跑。
+- **离线预检与报价，防止 AI 悄悄超支**：提交前零费用校验提示词格式、时间切点、`<Picture N>` / `<Audio N>` / `<Video N>` 素材绑定、媒体流与时长限制，并给出单镜和整批估价，确认后再下单。
 - **预算软顶与防重扣**：发单前必须显式传入预算上限（`--max-cny` 或 `--max-points`），并发批跑按「已结算 + 在途预留 + 下一单估价」控量；失败任务**永不自动重提交**。
-- **断线续拉与自动验片**：每笔订单落盘幂等断点，断网或超时后通过 `jobs resume / fetch` 续拉原单；成片经 FFmpeg 双流全片解码与规格校验后原子不覆盖落盘（重名自动递增 `_v2`），可选提取末帧。
+- **断线续拉与准 1080p 原片验片**：每笔订单落盘幂等断点，断网或超时后通过 `jobs resume / fetch` 续拉原单并记录费用台账；成片经 FFmpeg 双流全片解码与规格校验后原子不覆盖落盘（重名自动递增 `_v2`），不做二次有损压缩，可选提取末帧。
 - **零第三方 Python 依赖**：仅需 Python 3.10+ 标准库、FFmpeg / FFprobe，跨平台支持 macOS、Windows 10/11 与 Linux。
+
+---
+
+## 效果示例
+
+1. **一键环境与渠道体检（`doctor`）**：核对本机 Python、FFmpeg/FFprobe、H.264/AAC 编码器与云端 API 连通性。
+
+![环境与渠道体检](docs/images/doctor-check.png)
+
+2. **发单前免费预检与报价确认（`preflight`）**：核对通道、工作流、画幅/分辨率/帧数、预估费用与预算软上限，经确认后才上传素材并提交计费。
+
+![离线预检报价与预算确认](docs/images/preflight-quote.png)
+
+3. **实扣账单、FFmpeg 验片与真实成片交付（`gen`）**：展示预估与实际扣费对比、FFmpeg 验片通过结果与本地成片（示例：晨羽 5090 生成 5 秒 `1664×928` 24fps 视频，实扣 **¥0.2825**）。
+
+![成片交付与实扣费用](docs/images/delivery-result.png)
 
 ---
 
@@ -37,6 +55,8 @@
 | 默认并发 / 取消 | 默认 10 并发 / 60 在途；不支持 API 取消 | 默认 3 并发；支持 `jobs cancel` |
 
 **工作流选择**：默认 `jinyu-hybrid`（通用文戏/对白/剧情）；高速打斗或强动作镜头切换 `--workflow jinyu-combat`。
+
+> **晨羽双钱包避坑提醒**：晨羽实名认证后即可开通 API Key，账户分为**算力卡**（扣 GPU 推理费）与**现金余额**（创作者费 0.03 元/单固定走现金，不从算力卡扣），两个钱包均须有余额（现金单独充 10 元即够跑几百单）。
 
 详细渠道开通与参数说明见：[晨羽配置手册](references/chenyu.md) · [RunningHub 配置手册](references/runninghub.md)。
 
@@ -173,6 +193,7 @@ python3 scripts/h3.py ledger summary --json
 yc-h3-engine/
 ├── SKILL.md                     # AI Agent 执行入口
 ├── .env.example                 # 环境变量配置模板
+├── docs/images/                 # README 效果示例截图（不打入 Skill 发行包）
 ├── examples/                    # 最小离线提示词与批次清单样例
 ├── references/                  # 分场景参考文档（安装配置、双渠道手册、校验与清单）
 ├── scripts/
@@ -188,7 +209,7 @@ yc-h3-engine/
 
 ```sh
 python3 -m unittest discover -s tests
-python3 tools/pack_skillhub.py --check-only --json
+python3 tools/pack_skillhub.py --check-only --no-overlay --json
 ```
 
 - 原创代码与文档采用 [MIT License](LICENSE)。
