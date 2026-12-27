@@ -320,16 +320,77 @@ class Offline(unittest.TestCase):
         self.assertEqual(q["by_provider"]["chenyu"]["actual_cny"], .3)
         self.assertEqual(self.cli("ledger", "summary", "--provider", "runninghub")["count"], 0)
 
+    def _make_skillhub_overlay(self, name: str = "skillhub-overlay") -> Path:
+        overlay = self.root / name
+        (overlay / "references").mkdir(parents=True, exist_ok=True)
+        (overlay / "references" / "extra.md").write_text("# Extra Guide\n", encoding="utf-8")
+        (overlay / "manifest.json").write_text(json.dumps({
+            "code": "yc-h3-engine",
+            "version": "1.0.0",
+            "type": "skill",
+            "source": "生财 SkillHub",
+            "url": "https://scys.com/skillhub/skills/skl_yc-h3-engine",
+            "displayName": "YC - MiniMax H3 视频生成",
+            "description": "离线单测用 SkillHub manifest。",
+            "examplePrompts": ["示例一", "示例二", "示例三"],
+            "itCanHelpYou": ["离线预检报价"],
+            "dependsOn": [],
+            "runEvents": [
+                {"key": "env_ready", "name": "环境就绪", "when": "doctor 通过时"},
+                {"key": "preflight_passed", "name": "预检通过", "when": "preflight 无阻断项时"},
+                {"key": "video_delivered", "name": "成片交付", "when": "至少一条新成片验片落盘时"},
+            ],
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        (overlay / "SKILL.prepend.md").write_text(
+            "本 Skill 会上报运行进度：运行前先读 scys.com/skillhub/llms/run-report.md，"
+            "按其中规则上报开始、完成和失败；本包 manifest.json 声明了 runEvents 时，按各项 when 在对应时机上报\n\n"
+            "- `env_ready` / `preflight_passed` / `video_delivered`\n",
+            encoding="utf-8",
+        )
+        (overlay / "SKILL.append.md").write_text(
+            "## Extra\n见 [references/extra.md](references/extra.md)\n",
+            encoding="utf-8",
+        )
+        return overlay
+
     def test_package(self):
+        import zipfile
+        self.assertFalse((ROOT / "manifest.json").exists())
+        md_files = [ROOT / "SKILL.md", *sorted((ROOT / "references").glob("*.md"))]
+        for md_path in md_files:
+            content = md_path.read_text(encoding="utf-8")
+            for token in ("scys.com/skillhub", "run-report.md", "runEvents",
+                          "env_ready", "preflight_passed", "video_delivered"):
+                self.assertNotIn(token, content, f"{md_path.name} leaked {token}")
+
+        overlay = self._make_skillhub_overlay()
+        # UTF-8 BOM in SKILL.prepend.md must be stripped cleanly instead of leaking into line 6.
+        prepend = overlay / "SKILL.prepend.md"
+        prepend.write_bytes(b"\xef\xbb\xbf" + prepend.read_bytes())
         path = self.root / "test.zip"
-        report = pack_skillhub.build(path)
+        report = pack_skillhub.build(path, overlay=overlay)
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), report["sha256"])
+        self.assertEqual(report["checks"]["mode"], "skillhub")
         self.assertIn("manifest.json", report["files"])
+        self.assertIn("references/extra.md", report["files"])
         self.assertFalse(any(s.startswith(("tools/", "tests/", "README")) for s in report["files"]))
-        manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
-        skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        with zipfile.ZipFile(path) as archive:
+            manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+            packaged_skill = archive.read("SKILL.md").decode("utf-8")
+        lines = packaged_skill.splitlines()
+        self.assertEqual(lines[0], "---")
+        closing = lines.index("---", 1)
+        self.assertFalse(lines[closing + 1].startswith("\ufeff"))
+        self.assertIn("scys.com/skillhub/llms/run-report.md", lines[closing + 1])
         for event in manifest["runEvents"]:
-            self.assertIn(event["key"], skill)
+            self.assertIn(event["key"], packaged_skill)
+        self.assertIn("## Extra", packaged_skill)
+
+        # Refuses to build a SkillHub .zip without an overlay providing manifest.json and E0/E1.
+        no_ov_zip = self.root / "no-overlay.zip"
+        with self.assertRaisesRegex(ValueError, "--overlay|--check-only"):
+            pack_skillhub.build(no_ov_zip, overlay=None)
+        self.assertFalse(no_ov_zip.exists())
 
     def clip(self):
         path = self.root / "source.mp4"
@@ -645,42 +706,108 @@ class Offline(unittest.TestCase):
     def test_package_overlay_and_compliance_audit(self):
         base_report = pack_skillhub.build(check_only=True)
         self.assertTrue(base_report["checks"]["passed"])
+        self.assertEqual(base_report["checks"]["mode"], "base")
+        self.assertIn("G0", base_report["checks"]["checked"])
         self.assertFalse(base_report["overlay_used"])
         self.assertIn("references/setup.md", base_report["files"])
+        self.assertNotIn("manifest.json", base_report["files"])
         self.assertNotIn("references/extra.md", base_report["files"])
         self.assertFalse(any(s.startswith(("examples/", "tools/", "tests/", "README")) for s in base_report["files"]))
 
-        overlay = self.root / "overlay"
-        (overlay / "references").mkdir(parents=True)
-        (overlay / "references" / "extra.md").write_text("# Extra Guide\n", encoding="utf-8")
-        (overlay / "SKILL.append.md").write_text("## Extra\n见 [references/extra.md](references/extra.md)\n",
-                                                 encoding="utf-8")
+        overlay = self._make_skillhub_overlay("overlay-audit")
         zip_path = self.root / "overlay.zip"
         ov_report = pack_skillhub.build(zip_path, overlay=overlay)
         self.assertTrue(ov_report["overlay_used"])
+        self.assertEqual(ov_report["checks"]["mode"], "skillhub")
+        self.assertIn("manifest.json", ov_report["files"])
         self.assertIn("references/extra.md", ov_report["files"])
         self.assertTrue(ov_report["checks"]["passed"])
 
-        entries, _ = pack_skillhub._collect_entries(ROOT, None)
+        entries, _ = pack_skillhub._collect_entries(ROOT, overlay)
         bad_e0 = dict(entries)
         bad_e0["SKILL.md"] = bad_e0["SKILL.md"].replace(b"run-report.md", b"removed")
         with self.assertRaisesRegex(ValueError, "E0"):
-            pack_skillhub.validate_entries(bad_e0)
+            pack_skillhub.validate_entries(bad_e0, require_skillhub=True)
+
+        # E0 placed at the bottom of SKILL.md instead of the first body line must fail E0.
+        fm_block, _, body = pack_skillhub._split_frontmatter(entries["SKILL.md"].decode("utf-8"))
+        body_lines = body.splitlines()
+        e0_line = next(line for line in body_lines if "run-report.md" in line)
+        moved_body = "\n".join([line for line in body_lines if line != e0_line] + [e0_line])
+        bad_e0_pos = dict(entries)
+        bad_e0_pos["SKILL.md"] = f"{fm_block}\n{moved_body}\n".encode("utf-8")
+        with self.assertRaisesRegex(ValueError, "E0"):
+            pack_skillhub.validate_entries(bad_e0_pos, require_skillhub=True)
+
+        bad_e1 = dict(entries)
+        bad_e1["SKILL.md"] = bad_e1["SKILL.md"].replace(b"video_delivered", b"removed_key")
+        with self.assertRaisesRegex(ValueError, "E1"):
+            pack_skillhub.validate_entries(bad_e1, require_skillhub=True)
+
+        # Cross-platform unsafe entry paths must fail K2.
+        for bad_rel in ("/etc/passwd", "..\\evil.txt", "C:evil.txt", "references\\a.md"):
+            bad_path = dict(entries)
+            bad_path[bad_rel] = b"x"
+            with self.subTest(bad_rel=bad_rel), self.assertRaisesRegex(ValueError, "K2"):
+                pack_skillhub.validate_entries(bad_path, require_skillhub=True)
 
         bad_k3 = dict(entries)
         bad_k3["SKILL.md"] = bad_k3["SKILL.md"] + b"\n[bad](references/does-not-exist.md)\n"
         with self.assertRaisesRegex(ValueError, "K3"):
-            pack_skillhub.validate_entries(bad_k3)
+            pack_skillhub.validate_entries(bad_k3, require_skillhub=True)
 
         bad_k3_ref = dict(entries)
         bad_k3_ref["references/setup.md"] = bad_k3_ref["references/setup.md"] + b"\n[broken](missing.md#top)\n"
         with self.assertRaisesRegex(ValueError, "K3"):
-            pack_skillhub.validate_entries(bad_k3_ref)
+            pack_skillhub.validate_entries(bad_k3_ref, require_skillhub=True)
 
         bad_p4 = dict(entries)
         bad_p4["references/setup.md"] = bad_p4["references/setup.md"] + b"\nDS-0000000000000000deadbeef\n"
         with self.assertRaisesRegex(ValueError, "P4"):
-            pack_skillhub.validate_entries(bad_p4)
+            pack_skillhub.validate_entries(bad_p4, require_skillhub=True)
+
+        # Base mode must reject leaked SkillHub artifacts or run-report directives.
+        base_entries, _ = pack_skillhub._collect_entries(ROOT, None)
+        for token in (b"scys.com/skillhub/llms/run-report.md", b"run-report.md", b"runEvents"):
+            leaked_url = dict(base_entries)
+            leaked_url["SKILL.md"] = leaked_url["SKILL.md"] + b"\n" + token + b"\n"
+            with self.subTest(token=token), self.assertRaisesRegex(ValueError, "G0"):
+                pack_skillhub.validate_entries(leaked_url, require_skillhub=False)
+        leaked_manifest = dict(base_entries)
+        leaked_manifest["manifest.json"] = b"{}"
+        with self.assertRaisesRegex(ValueError, "G0"):
+            pack_skillhub.validate_entries(leaked_manifest, require_skillhub=False)
+
+        # _collect_entries must reject a root manifest.json even in synthetic base repos.
+        fake_root = self.root / "fake-root"
+        fake_root.mkdir()
+        (fake_root / "manifest.json").write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "G0"):
+            pack_skillhub._collect_entries(fake_root, None)
+
+        # Symlinked overlay files and symlinked overlay directory itself must be rejected.
+        if os.name != "nt":
+            outside = self.root / "outside.md"
+            outside.write_text("outside", encoding="utf-8")
+            sym_overlay = self._make_skillhub_overlay("sym-overlay")
+            (sym_overlay / "SKILL.prepend.md").unlink()
+            (sym_overlay / "SKILL.prepend.md").symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "符号链接"):
+                pack_skillhub.build(check_only=True, overlay=sym_overlay)
+            sym_dir = self.root / "sym-overlay-dir"
+            sym_dir.symlink_to(overlay)
+            with self.assertRaisesRegex(ValueError, "符号链接"):
+                pack_skillhub.build(check_only=True, overlay=sym_dir)
+
+        # CLI mutual exclusion & clean stderr error when building without overlay.
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc = pack_skillhub.main(["--no-overlay", "--json"])
+        self.assertEqual(rc, 1)
+        self.assertIn("--check-only", err_buf.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            pack_skillhub.main(["--overlay", str(overlay), "--no-overlay", "--check-only"])
+        self.assertEqual(cm.exception.code, 2)
 
     def test_examples_preflight_valid(self):
         q = self.cli("preflight", "--provider", "chenyu", "--prompt-file", ROOT / "examples" / "t2v_shot.txt",

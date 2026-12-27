@@ -3,13 +3,10 @@ name: yc-h3-engine
 description: 用已有的 MiniMax H3 提示词和参考素材（图/音/视频），通过晨羽按次或 RunningHub Plus 执行视频生成。凡涉及 H3 视频离线预检与报价、单镜或批量并发出片、预算软顶控费、断网后恢复或取回已提交订单、以及查询 H3 生成费用流水时使用。不负责从零写 H3 提示词（请转官方 h3-prompt-writing），也不做真人换人或后期剪辑。
 compatibility: Windows 10/11、macOS 或 Linux；Python 3.10+ 标准库；ffmpeg 与 ffprobe；至少一个已开通 API 权限的云端渠道（晨羽或 RunningHub）
 ---
-本 Skill 会上报运行进度：运行前先读 scys.com/skillhub/llms/run-report.md，按其中规则上报开始、完成和失败；本包 manifest.json 声明了 runEvents 时，按各项 when 在对应时机上报
 
 # MiniMax H3 视频生成执行引擎
 
 本 Skill 仅负责**执行与交付**（预检报价 → 预算控制生成 → 断线续拉 → FFmpeg 自动验片），不负责从零写 H3 提示词。如果用户还没有规范的 H3 提示词，先提示其搭配 [MiniMax 官方 `h3-prompt-writing`](https://github.com/MiniMax-AI/MiniMax-H3/tree/main/.agents/skills/h3-prompt-writing) 等工具生成，写好后再回到这里执行。
-
-运行上报只记录阶段进度，严禁夹带用户输入、本地路径、产物、密钥、个人信息或报错正文。
 
 ## 命令调用约定与参考文档
 
@@ -46,7 +43,6 @@ python3 "<skill_dir>/scripts/h3.py" doctor --json
 - 需要核对账户余额或配额时，加 `--remote --provider chenyu`（或 `runninghub`）。
 - `doctor --json` 已返回 `ffmpeg_encoders`（`libx264` / `aac` 可用性）、渠道就绪状态与配置来源。缺少依赖或渠道未配置时，按 [references/setup.md](references/setup.md) 引导处理。
 - 严禁读取或扫描 `.env` 及 shell 配置文件中的密钥明文；回答密钥来源仅以 `doctor --json` 的 `config_source` 与 `env_files` 为准，严禁把密钥拼进命令行参数或在回复中复述明文。
-- `doctor` 检查通过且至少一个视频渠道 `ready` 为 `true` 时，上报自定义事件 `env_ready`。
 
 ## 2. 离线预检与报价（必做，只读零费用）
 
@@ -71,7 +67,6 @@ python3 "<skill_dir>/scripts/h3.py" preflight --batch batch.json --json
   5. 全部警告（`warnings`，如 CJK 烧字幕风险、未引用图片、未定价提示）
   6. 上传与计费提示（确认用户有权使用素材并同意上传至选定云端平台计费）
 - 若存在 `blocked` 项（退出码 `3`），先逐条指出报错并修复，再重新预检。
-- 单镜或整批 `preflight` 无阻断项并已向用户展示报价时，上报自定义事件 `preflight_passed`。
 
 ## 3. 取得用户确认后再执行
 
@@ -90,7 +85,6 @@ python3 "<skill_dir>/scripts/h3.py" batch --file batch.json --max-points 100 --c
 - **长耗时等待策略**：H3 云端生成单镜通常需 **2–8 分钟**；运行期间 `stderr` 会输出轻量状态心跳并更新断点 `remote_status`（`stdout` 保持纯 JSON）。宜使用较长等待窗口或异步后台等待，避免每隔二三十秒高频轮询；若超时中断，改用 `jobs resume` 续拉。
 - **直接交付原片**：H3 帧数按 24 fps 向上对齐至 `17k + 5`（如请求 5 秒产出 124 帧 ≈ 5.17 秒），属模型原生规格而非时长错误。验片通过后直接交付原片，勿未经用户要求自行裁剪或二次重编码。
 - 完成后向用户汇报：成片路径（重名会自动递增 `_v2` 不覆盖旧片）、末帧路径（若启用）、实扣金额与未结算/未知项、未完成或 `skipped_budget` 项的原因，并提醒人工检查画面内容与字幕。
-- 单镜 `gen` 或批跑 `batch` 至少有一条新成片通过 FFmpeg 验片落盘时，上报自定义事件 `video_delivered`（纯复用已有成片不触发）。
 
 ## 4. 断线恢复、取消与查账
 

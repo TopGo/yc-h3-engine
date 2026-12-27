@@ -172,14 +172,13 @@ python3 scripts/h3.py ledger summary --json
 ```text
 yc-h3-engine/
 ├── SKILL.md                     # AI Agent 执行入口
-├── manifest.json                # Skill 元数据与运行事件声明
 ├── .env.example                 # 环境变量配置模板
 ├── examples/                    # 最小离线提示词与批次清单样例
 ├── references/                  # 分场景参考文档（安装配置、双渠道手册、校验与清单）
 ├── scripts/
 │   ├── h3.py                    # 唯一 CLI 入口
 │   └── lib/                     # 引擎核心与工作流节点图
-├── tools/pack_skillhub.py       # SkillHub 合规自检与白名单打包脚本
+├── tools/pack_skillhub.py       # 发行包合规自检与白名单打包脚本
 └── tests/test_engine.py         # 全离线单元测试（禁止真实付费请求）
 ```
 
